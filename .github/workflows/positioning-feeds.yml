@@ -37,6 +37,7 @@ jobs:
       # The job's inputs and memory: members.json + edgar/*.json (data) and the last positioning files (data-pos), restored
       # from R2 (SHA-256 checked, all or nothing). A separate step, so the R2 keys are only in the environment of r2sync.py.
       - name: Restore from Cloudflare R2
+        id: restore
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -44,8 +45,15 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           mkdir -p data pos
-          python .github/scripts/r2sync.py --pull data data || echo "::warning::R2 restore of data failed"
-          python .github/scripts/r2sync.py --pull pos data-pos || echo "::warning::R2 restore of data-pos failed"
+          # Both restores must succeed before anything is published (a partial pos/ would delete or degrade files in R2).
+          # Each is retried once after a minute (a read while the data job is mid-copy can fail its checksum check).
+          ok=1
+          for p in "data data" "pos data-pos"; do
+            set -- $p
+            python .github/scripts/r2sync.py --pull "$1" "$2" || { sleep 60; python .github/scripts/r2sync.py --pull "$1" "$2"; } \
+              || { echo "::warning::R2 restore of $2 failed: this run publishes nothing"; ok=0; }
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
       - name: Fetch
         env:
           SANDY_SITE: ${{ vars.SANDY_SITE || 'https://sandy.sandy-relay.workers.dev' }}   # repository variable; change it there
@@ -61,6 +69,7 @@ jobs:
       # A separate step, so the R2 keys are only in the environment of r2sync.py. Skipped with a warning while the R2_*
       # secrets are not set; an empty pos/ folder never empties the bucket.
       - name: Copy changed files to Cloudflare R2
+        if: steps.restore.outputs.ok == '1'
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}         # upload token scoped to one bucket; masked in logs
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
