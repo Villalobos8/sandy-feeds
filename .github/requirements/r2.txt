@@ -3,9 +3,9 @@
 # Versions: the newest boto3/botocore at least 7 days old (as the Dependabot cooldown); python-dateutil stays 2.x (botocore
 # needs <3); urllib3 must match the pin in feeds.txt. Hashes copied from PyPI and checked against the downloaded files.
 # Regenerate: uv pip compile <(echo boto3==X) --python-version 3.12 --python-platform x86_64-manylinux_2_28 --generate-hashes -o this file
-boto3==1.44.18 \
-    --hash=sha256:232b51762ec4dc19e3d309f06494b5107101fd487aac9a976f7dfab2a2277304 \
-    --hash=sha256:f5a718e7a500dbbaa4a229d64f60f3251f66b1d7923eafc7943ac35ffd156797
+boto3==1.44.22 \
+    --hash=sha256:935fa4ec62e5dba5dda81175694249275b1c06a978d510de07670051428aff1d \
+    --hash=sha256:f73f5901153695f79837f01ba36e2f59e7289bf55da489e752805940c8648278
 botocore==1.44.22 \
     --hash=sha256:4a453149555deadb4a75ec8f40147f89b1e71c5d8260a66a7f8fd0f81a7fa7b2 \
     --hash=sha256:fa327eefd8859c23fd0c0bc9868044f7ae60c180044c88fca077f54d37679d54
