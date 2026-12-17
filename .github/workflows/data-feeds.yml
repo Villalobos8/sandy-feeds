@@ -90,7 +90,15 @@ jobs:
           }
           # Start from everything last published: the R2 copy (every file SHA-256 checked against its manifest, all or nothing).
           mkdir -p out
-          r2sync --pull out data || echo "::warning::could not restore the last published data from R2"
+          # Publishing only after a full restore: a round that started from an empty or partial folder would delete from
+          # R2 every file it did not rebuild. A failed restore (e.g. read while another job was mid-copy) is retried once
+          # after a minute, then again at the start of every round; until one succeeds, nothing is copied to R2.
+          restored=0
+          for try in 1 2; do
+            if r2sync --pull out data; then restored=1; break; fi
+            [ "$try" = 1 ] && sleep 60
+          done
+          [ "$restored" = 1 ] || echo "::warning::could not restore the last published data from R2: nothing is published until a restore succeeds"
           # The stocks on Sandy's screens (feeds.py adds them to SEC coverage): read from the site's terminal page.
           curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/terminal.html" -o terminal.html \
             || echo "::warning::could not read the site's terminal page: SEC coverage is index members only this run"
@@ -229,8 +237,13 @@ jobs:
           while :; do
             i=$((i + 1)); t0=$(date +%s)
             echo "::group::Round $i"
+            if [ "$restored" != 1 ] && r2sync --pull out data; then restored=1; echo "R2 restore succeeded in round $i"; fi
             refresh
-            r2sync out data || echo "::warning::R2 copy failed in round $i"   # only changed files; logs counts only
+            if [ "$restored" = 1 ]; then
+              r2sync out data || echo "::warning::R2 copy failed in round $i"   # only changed files; logs counts only
+            else
+              echo "::warning::round $i not published: no full restore from R2 yet"
+            fi
             echo "::endgroup::"
             next=$(( t0 + 600 ))
             [ $(( next - start )) -ge $(( 315 * 60 )) ] && break
