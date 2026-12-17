@@ -1,0 +1,5 @@
+# Pinned with hashes for the data-feeds job (Python 3.12, Linux x86_64). Direct packages: pysentiment2 (installed with --no-deps)
+# Regenerate: uv pip compile <list> --python-version 3.12 --python-platform x86_64-manylinux_2_28 --generate-hashes --no-deps -o this file
+pysentiment2==0.1.1 \
+    --hash=sha256:d0ff7a0b702654baeff6a6bec231e56ba4c4c9bc9ad4730856e8ca69335450c7 \
+    --hash=sha256:ec1a3c5b8a53fb4beb8ad8d8b591c28ea13163a452fd044d698fba29d97e1185

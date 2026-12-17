@@ -1,0 +1,69 @@
+# Sandy positioning feeds (open regulatory data only, see .github/scripts/positioning.py and docs/POSITIONING.md):
+#   short.json    FINRA short interest (twice a month), FINRA daily short-sale volume, SEC fails-to-deliver, per covered ticker
+#   own13f.json   13F holders of each covered stock, last two quarters, from the SEC's EDGAR filings
+#   13f/*.json.gz working files (one quarter's 13F holdings in covered securities), so each run only reads new filings
+# The changed files are copied to the Cloudflare R2 bucket under data-pos/ (.github/scripts/r2sync.py), apart from the data/
+# prefix of the 10-minute data job, so the two never overwrite each other. The Sandy site serves them at /data-pos/...
+# Every source here updates at most daily (short interest twice a month, 13F quarterly), so a run every 3 hours is plenty
+# (GitHub may fire scheduled runs less often; the panels show each file's own date).
+name: Refresh positioning feeds
+
+on:
+  schedule:
+    - cron: "41 */3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/positioning-feeds.yml", ".github/scripts/positioning.py", ".github/scripts/r2sync.py"]
+
+permissions:
+  contents: read             # the job only reads this repository; the data goes to R2, never to a branch
+
+concurrency:
+  group: positioning-feeds
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1, pinned to its commit (security review, Dec 2026)
+        with: { persist-credentials: false }   # the token is not left in .git/config for third-party packages to read
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: { python-version: "3.12" }
+      # boto3 for the copy to Cloudflare R2: exact versions with SHA-256 hashes, see the header of r2.txt
+      - run: pip install -q --require-hashes -r .github/requirements/r2.txt
+      # The job's inputs and memory: members.json + edgar/*.json (data) and the last positioning files (data-pos), restored
+      # from R2 (SHA-256 checked, all or nothing). A separate step, so the R2 keys are only in the environment of r2sync.py.
+      - name: Restore from Cloudflare R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          mkdir -p data pos
+          python .github/scripts/r2sync.py --pull data data || echo "::warning::R2 restore of data failed"
+          python .github/scripts/r2sync.py --pull pos data-pos || echo "::warning::R2 restore of data-pos failed"
+      - name: Fetch
+        env:
+          SANDY_SITE: ${{ vars.SANDY_SITE || 'https://sandy.sandy-relay.workers.dev' }}   # repository variable; change it there
+          SEC_CONTACT: ${{ secrets.SEC_CONTACT }}   # masked in logs; only sent in the User-Agent to sec.gov
+          POS_BUDGET_MIN: "60"                      # minutes of 13F reading per run (the first quarters take two or three runs)
+        run: |
+          set -uo pipefail
+          # The stocks on Sandy's screens (added to the covered tickers): read from the site's terminal page.
+          curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/terminal.html" -o terminal.html \
+            || echo "::warning::could not read the site's terminal page: index members only this run"
+          python .github/scripts/positioning.py pos data || echo "::warning::positioning.py failed"
+          ls -la pos pos/13f 2>/dev/null | head -20
+      # A separate step, so the R2 keys are only in the environment of r2sync.py. Skipped with a warning while the R2_*
+      # secrets are not set; an empty pos/ folder never empties the bucket.
+      - name: Copy changed files to Cloudflare R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}         # upload token scoped to one bucket; masked in logs
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python .github/scripts/r2sync.py pos data-pos || echo "::warning::R2 copy failed"

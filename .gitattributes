@@ -1,0 +1,4 @@
+# Keep line endings LF in the repository, whatever the OS (Git for Windows would otherwise convert to CRLF on checkout).
+* text=auto eol=lf
+*.png binary
+*.pdf binary

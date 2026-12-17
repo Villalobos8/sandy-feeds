@@ -1,0 +1,248 @@
+# Sandy data feeds. Every 10 minutes (inside one long run of ~5h20, which then starts the next run) this job fetches:
+#   pizza.json       PizzINT Pentagon Pizza Index (DOUGHCON + per-pizzeria activity)
+#   breaking.json    PizzINT breaking prediction markets (biggest moves, last 6h)
+#   polymarket.json  the 500 most active open Polymarket events
+#   symbols.json     every US-listed stock and ETF (Nasdaq Trader directory), once a day
+#   rates.json       US Treasury yield curve + fed funds from FRED (needs the FRED_API_KEY secret), hourly
+# and, from .github/scripts/feeds.py (open data only, see docs/DATA-SOURCES.md):
+#   crp.json         Damodaran country and equity risk premiums, checked daily
+#   macro.json       FRED US macro series (6-hourly) + IMF World Economic Outlook by country (daily)
+#   members.json     index members from ETF holdings filed with the SEC (N-PORT) + OpenFIGI tickers, daily
+#   sectors.json     S&P 500 members by sector from the Select Sector SPDR ETFs' N-PORT holdings, daily
+#   edgar/*.json     SEC XBRL company facts for S&P 500, Nasdaq-100 and screen stocks, each refreshed daily
+#   regime-hist.json FRED series of the MACRO regime as first published (ALFRED initial releases), daily, for RBT
+#   filings.json     live SEC filings stream (EDGAR latest filings) for those companies, every ~10 minutes
+#   events.json      IPO lock-up expiries read from SEC 424B4 prospectuses (.github/scripts/events.py), every 6 hours
+#                    (needs the SEC_CONTACT secret: the contact email the SEC asks automated clients to send)
+# and, from .github/scripts/altdata.py (open, official sources):
+#   alt/*.json       Wikipedia attention per stock, Congress trades (House and Senate STOCK Act reports), TSA checkpoint numbers
+# and, from .github/scripts/sentiment.py (free sources, shared text pipeline in textpipe.py):
+#   sent/*.json      Crowd Psychology: GDELT news (raw GKG files, every round), Bluesky posts (FinBERT + lexicons, every
+#                    3 hours per name), 4chan /biz/ and finance newsletters (forums.py), Wikipedia attention
+#                    (optional BSKY_HANDLE / BSKY_APP_PASSWORD secrets: a Bluesky app password)
+# and, from .github/scripts/fedtone.py (federalreserve.gov feeds and pages):
+#   fed/*.json       Fed speech tone: FOMC statements, minutes, press conferences and Board speeches scored hawkish / dovish
+#                    (rule-based for now; FOMC-RoBERTa via fomc_model.py once Hugging Face grants access, see fed-model-check.yml)
+# and, from .github/scripts/eartone.py (SEC EDGAR 8-K Item 2.02 exhibits):
+#   earn/*.json      Earnings tone: press releases, and prepared remarks / transcripts when filed, scored with FinBERT
+# and copies the changed files to the Cloudflare R2 bucket under data/ (.github/scripts/r2sync.py), where the Sandy site
+# serves them at /data/... Each run starts from the bucket's last copy (r2sync.py --pull), so nothing is kept on GitHub.
+name: Refresh data feeds
+
+on:
+  schedule:
+    - cron: "7 * * * *"      # backup start only: GitHub fires it about once a day (see "Hand over" below)
+  workflow_dispatch:
+  push:                      # also run right away when this file changes
+    branches: [main]
+    paths: [".github/workflows/data-feeds.yml", ".github/scripts/**"]
+
+permissions:
+  contents: read             # the job only reads this repository; the data goes to R2, never to a branch
+  actions: write             # lets a run start the next one (workflow_dispatch), see the last step
+
+concurrency:
+  group: data-feeds
+  cancel-in-progress: true   # a new run (handover, backup cron or workflow change) replaces the running loop
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1, pinned to its commit (security review, Dec 2026)
+        with: { persist-credentials: false }   # the token is not left in .git/config for third-party packages to read
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: { python-version: "3.12" }
+      # openpyxl reads Damodaran's spreadsheet, pypdf the House trade reports; onnxruntime, tokenizers and numpy run FinBERT,
+      # vaderSentiment and pysentiment2 (Loughran-McDonald word lists) are the lexicons of the Crowd Psychology text pipeline
+      # Exact versions with SHA-256 hashes (.github/requirements/): pip refuses any file that differs, so a hijacked package
+      # release can't run in this job, which holds the R2 upload token. To update: see the header of feeds.txt.
+      - run: |
+          pip install -q --require-hashes -r .github/requirements/feeds.txt
+          pip install -q --require-hashes --no-deps -r .github/requirements/feeds-nodeps.txt
+          pip install -q --require-hashes -r .github/requirements/r2.txt   # boto3, for the copy to Cloudflare R2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0; FinBERT (int8 ONNX, ~110 MB) downloaded once, not every run
+        with:
+          path: ~/.cache/sandy-finbert
+          key: finbert-xenova-int8-v1
+      # FOMC-RoBERTa for Fed speech tone: off for now (rule-based score). To switch it on, restore ~/.cache/sandy-fomc
+      # (key fomc-roberta-int8-v1) and run .github/scripts/fomc_model.py with the HF_TOKEN secret, as in the fed-probe branch
+      # of the archived repo sandy-terminal-archive (its probe-fed.yml).
+      - name: Fetch and publish every 10 minutes
+        env:
+          SANDY_SITE: ${{ vars.SANDY_SITE || 'https://sandy.sandy-relay.workers.dev' }}   # repository variable; change it there
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}   # masked in logs; never written to files
+          SEC_CONTACT: ${{ secrets.SEC_CONTACT }}     # masked in logs; only sent in the User-Agent to sec.gov
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}             # optional: a Bluesky account for search (app password,
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }} # not the account password); never written to files
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}         # Cloudflare R2 upload token, scoped to one bucket;
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }} # masked in logs, never written to files, and only
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}                   # passed to r2sync.py (see "export -n" below)
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          # The R2 keys stay in this shell but are not exported, so the feed scripts and their packages never see them;
+          # r2sync() hands them to r2sync.py alone.
+          export -n R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET
+          r2sync() {
+            R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" R2_ENDPOINT="$R2_ENDPOINT" \
+              R2_BUCKET="$R2_BUCKET" python .github/scripts/r2sync.py "$@"
+          }
+          # Start from everything last published: the R2 copy (every file SHA-256 checked against its manifest, all or nothing).
+          mkdir -p out
+          r2sync --pull out data || echo "::warning::could not restore the last published data from R2"
+          # The stocks on Sandy's screens (feeds.py adds them to SEC coverage): read from the site's terminal page.
+          curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/terminal.html" -o terminal.html \
+            || echo "::warning::could not read the site's terminal page: SEC coverage is index members only this run"
+          refresh() {
+            set -uo pipefail
+            mkdir -p out
+            UA="Mozilla/5.0 (personal market terminal; github.com/${GITHUB_REPOSITORY})"
+
+            # FRED: US Treasury yield curve and fed funds (public-domain H.15 series), refreshed hourly
+            if [ -n "${FRED_API_KEY:-}" ]; then
+              last=$(jq -r '.fetched_at // ""' out/rates.json 2>/dev/null || true)
+              age=999999; [ -n "$last" ] && age=$(( $(date -u +%s) - $(date -u -d "$last" +%s 2>/dev/null || echo 0) ))
+              if [ "$age" -gt 3600 ]; then
+                : > rates.ndjson; fred_ok=1
+                for s in DGS1MO DGS3MO DGS6MO DGS1 DGS2 DGS3 DGS5 DGS7 DGS10 DGS20 DGS30 DFF T10Y2Y; do
+                  if curl -fsS --max-time 20 "https://api.stlouisfed.org/fred/series/observations?series_id=$s&api_key=$FRED_API_KEY&file_type=json&sort_order=desc&limit=10" -o fr.json \
+                     && jq -e '.observations | type == "array"' fr.json >/dev/null; then
+                    jq -c --arg s "$s" '{id: $s, obs: ([.observations[] | select(.value != ".") | {d: .date, v: (.value | tonumber)}] | .[:5])}' fr.json >> rates.ndjson
+                  else fred_ok=0; fi
+                done
+                if [ "$fred_ok" = 1 ]; then
+                  jq -s '{fetched_at: (now|todate), source: "FRED, Federal Reserve Bank of St. Louis (H.15 selected interest rates)", series: (map({(.id): .obs}) | add)}' rates.ndjson > out/rates.json
+                  echo "FRED ok: $(jq '.series | length' out/rates.json) series, 10Y $(jq -r '.series.DGS10[0].v' out/rates.json)% on $(jq -r '.series.DGS10[0].d' out/rates.json)"
+                else
+                  echo "::warning::FRED fetch failed: check the FRED_API_KEY secret"
+                fi
+              fi
+            else
+              echo "::warning::FRED_API_KEY secret is not set"
+            fi
+
+
+            # PizzINT breaking markets: the prediction markets that moved most in the last 6 hours (what Polyglobe plots)
+            if curl -fsS --max-time 30 -A "$UA" "https://www.pizzint.watch/api/markets/breaking?window=6h&final_limit=20" -o raw_breaking.json \
+               && jq -e '.markets | type == "array"' raw_breaking.json >/dev/null; then
+              jq '{fetched_at: (now|todate),
+                   markets: [ .markets[] | {title, slug: (.parent_slug // .event_slug // .slug), market_slug: .slug,
+                                            start: .start_price_24h, last: .latest_price, move: .price_movement, vol: .volume_24h,
+                                            places: [ (.locations // [])[] | if type == "object" then (.name // .label // .country // "") else tostring end ]
+                                                    | map(select(. != "")) } ] }' raw_breaking.json > out/breaking.json
+              echo "Breaking markets ok: $(jq '.markets | length' out/breaking.json)"
+            else
+              echo "::warning::PizzINT breaking markets fetch failed, keeping previous data"
+            fi
+
+            # Symbol search list: every US-listed stock and ETF (Nasdaq Trader symbol directory), refreshed once a day
+            today=$(date -u +%F)
+            if [ -s out/symbols.json ] && [ "$(jq -r '.date // ""' out/symbols.json 2>/dev/null)" = "$today" ]; then
+              echo "Symbols already refreshed today"
+            elif curl -fsS --compressed --max-time 60 -A "$UA" "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt" -o nq.txt \
+                 && curl -fsS --compressed --max-time 60 -A "$UA" "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt" -o ot.txt \
+                 && [ "$(wc -l < nq.txt)" -gt 1000 ] && [ "$(wc -l < ot.txt)" -gt 1000 ]; then
+              # Nasdaq listings: Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot|ETF|NextShares
+              jq -R -s -c '[split("\n")[] | select(length > 0) | split("|")
+                 | select(.[0] != "Symbol" and (.[0] | startswith("File Creation") | not) and .[3] == "N"
+                          and (.[1] | test("Warrant|Rights?$| Units?$") | not))
+                 | ["NASDAQ:" + .[0], (.[1] | sub(" - .*$"; "")), (if .[6] == "Y" then "ETF" else "EQ" end)]]' nq.txt > nq.json
+              # Other listings: ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot|Test Issue|NASDAQ Symbol
+              # Exchange A = NYSE American, N = NYSE, P = NYSE Arca, Z = Cboe BZX (TradingView: AMEX, NYSE, AMEX, CBOE)
+              jq -R -s -c '{"A": "AMEX", "N": "NYSE", "P": "AMEX", "Z": "CBOE"} as $m
+                 | [split("\n")[] | select(length > 0) | split("|")
+                 | select(.[0] != "ACT Symbol" and (.[0] | startswith("File Creation") | not) and .[6] == "N"
+                          and ($m[.[2]] != null) and (.[0] | test("^[A-Z.]+$")) and (.[1] | test("Warrant|Rights?$| Units?$") | not))
+                 | [$m[.[2]] + ":" + .[0], (.[1] | sub(" (Common Stock|Common Shares|Ordinary Shares)$"; "")), (if .[4] == "Y" then "ETF" else "EQ" end)]]' ot.txt > ot.json
+              jq -s -c --arg d "$today" '{date: $d, source: "Nasdaq Trader symbol directory", rows: (.[0] + .[1])}' nq.json ot.json > out/symbols.json
+              echo "Symbols ok: $(jq '.rows | length' out/symbols.json)"
+            else
+              echo "::warning::Nasdaq Trader symbol directory fetch failed, keeping previous list"
+            fi
+
+            # PizzINT: Pentagon-area pizzeria activity and DOUGHCON level
+            if curl -fsS --max-time 30 -A "$UA" "https://www.pizzint.watch/api/dashboard-data" -o raw_pizza.json \
+               && jq -e '.success == true' raw_pizza.json >/dev/null; then
+              jq '{fetched_at: (now|todate), overall_index, defcon_level, defcon_details, active_spikes, has_active_spikes,
+                   timestamp, data_freshness,
+                   places: [.data[] | {name, current_popularity, percentage_of_usual, is_spike, spike_magnitude,
+                                       data_source, data_freshness, recorded_at, address, is_closed_now,
+                                       baseline: (.baseline_popular_times // {}),
+                                       spark: [.sparkline_24h[]? | {t: .recorded_at, v: .current_popularity}]}]}' \
+                 raw_pizza.json > out/pizza.json
+              echo "PizzINT ok"
+            else
+              echo "::warning::PizzINT fetch failed, keeping previous data"
+            fi
+
+            # Polymarket: the 500 most active open events (by 24h volume)
+            : > all.ndjson
+            pm_err=""
+            for off in 0 100 200 300 400; do
+              code=$(curl -sS --compressed --max-time 30 -A "$UA" -H "Accept: application/json" -w "%{http_code}" -o page.json \
+                "https://gamma-api.polymarket.com/events?active=true&closed=false&archived=false&order=volume24hr&ascending=false&limit=100&offset=$off" || echo "000")
+              if [ "$code" != "200" ] || ! jq -e 'type == "array"' page.json >/dev/null 2>&1; then
+                pm_err="HTTP $code: $(head -c 160 page.json 2>/dev/null | tr -d '\n\r')"; break
+              fi
+              jq -c '.[]' page.json >> all.ndjson
+            done
+            [ -n "$pm_err" ] && echo "::warning::Polymarket at offset $off: $pm_err"
+            if [ -s all.ndjson ]; then
+              jq -s '{fetched_at: (now|todate),
+                      events: [ .[] | {id, slug, title, endDate,
+                                       volume24hr: (.volume24hr // 0), volume: (.volume // 0), liquidity: (.liquidity // 0),
+                                       tags: [ .tags[]? | .label ],
+                                       markets: ([ .markets[]? | select(.active == true and .closed != true)
+                                                   | {q: (.groupItemTitle // .question // ""),
+                                                      slug: (.slug // ""),
+                                                      outcomes: ((.outcomes // "[]") | fromjson? // []),
+                                                      prices: ((.outcomePrices // "[]") | fromjson? // [])} ]
+                                                 | sort_by(-((.prices[0] // "0") | tonumber? // 0)) | .[:8]) } ] }' \
+                 all.ndjson > out/polymarket.json
+              echo "Polymarket ok: $(jq '.events | length' out/polymarket.json) events"
+            else
+              echo "::warning::Polymarket fetch failed, keeping previous data"
+            fi
+
+            # Step-5 feeds: Damodaran CRP, FRED/IMF macro, index members, SEC company facts (each keeps its last good file)
+            python .github/scripts/feeds.py out || echo "::warning::feeds.py failed"
+            # Event edge: IPO lock-up expiries from SEC 424B4 prospectuses (events.json, every 6 hours)
+            python .github/scripts/events.py out || echo "::warning::events.py failed"
+            # Alternative data: Wikipedia attention, Congress trades, TSA checkpoint numbers (alt/*.json)
+            python .github/scripts/altdata.py out || echo "::warning::altdata.py failed"
+            # Crowd Psychology: news and Bluesky tone, attention, emotion and narratives for covered names (sent/*.json)
+            python .github/scripts/sentiment.py out || echo "::warning::sentiment.py failed"
+            # Fed speech tone: FOMC statements, minutes, press conferences, Board speeches (fed/*.json)
+            python .github/scripts/fedtone.py out || echo "::warning::fedtone.py failed"
+            # Earnings tone: 8-K earnings releases and filed call remarks / transcripts, FinBERT (earn/*.json)
+            python .github/scripts/eartone.py out || echo "::warning::eartone.py failed"
+            # RBT (quant tools): FRED regime series as first published (ALFRED), once a day
+            python .github/scripts/regime_hist.py out || echo "::warning::regime_hist.py failed"
+            ls -la out | head -20; echo "edgar files: $(ls out/edgar 2>/dev/null | wc -l)"
+
+          }
+          # GitHub fires the hourly schedule only about once a day, so each run refreshes every 10 minutes for
+          # about 5h30 (measured in time, not rounds, so a slow round can't push the job past its time limit),
+          # then the next step starts a fresh run. The backup cron restarts the chain if a handover is ever lost.
+          start=$(date +%s); i=0
+          while :; do
+            i=$((i + 1)); t0=$(date +%s)
+            echo "::group::Round $i"
+            refresh
+            r2sync out data || echo "::warning::R2 copy failed in round $i"   # only changed files; logs counts only
+            echo "::endgroup::"
+            next=$(( t0 + 600 ))
+            [ $(( next - start )) -ge $(( 315 * 60 )) ] && break
+            now=$(date +%s); [ "$next" -gt "$now" ] && sleep $(( next - now ))
+          done
+          echo "Ran $i rounds in $(( ($(date +%s) - start) / 60 )) minutes"
+          true
+      # Start the next run. A workflow_dispatch sent with GITHUB_TOKEN creates a new run (other GITHUB_TOKEN events don't),
+      # so the 10-minute refresh carries on around the clock. Skipped when this run was cancelled: whatever cancelled it
+      # (a newer run) is already carrying on.
+      - name: Hand over to a fresh run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run data-feeds.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

@@ -1,0 +1,14 @@
+# Weekly update proposals (pull requests only, nothing merges by itself) for the pinned GitHub Actions and the
+# hash-pinned Python packages of the data jobs. Security review, Dec 2026.
+# cooldown: only versions released at least 7 days ago are proposed, so a hijacked release is usually caught and
+# pulled before it reaches Sandy. Security updates are not delayed (cooldown applies to version updates only).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }

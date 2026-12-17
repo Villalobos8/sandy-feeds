@@ -1,0 +1,19 @@
+# Temporary: once a day, checks whether Hugging Face has granted access to the gated FOMC-RoBERTa model (HF_TOKEN secret).
+# Reads one small file; changes nothing. Remove once the model is switched on.
+name: Check FOMC-RoBERTa access
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $HF_TOKEN" https://huggingface.co/gtfintechlab/FOMC-RoBERTa/resolve/main/config.json)
+          echo "HF access HTTP $code"
+          if [ "$code" = 200 ]; then echo "FOMC_ACCESS=GRANTED"; else echo "FOMC_ACCESS=PENDING"; fi
