@@ -1,0 +1,115 @@
+"""Index members, world listings and the SEC universe in feeds.py, with SEC and OpenFIGI faked (no network).
+
+    python tests/world_test.py        prints PASS / FAIL lines, exit 1 on any failure
+"""
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__))); from paths import *  # tests/paths.py
+import importlib.util, json, os, shutil, sys
+
+os.environ["SEC_CONTACT"] = "test@example.com"
+work = OUT + "/world"
+shutil.rmtree(work, ignore_errors=True); os.makedirs(work)
+spec = importlib.util.spec_from_file_location("feeds", REPO + "/.github/scripts/feeds.py")
+f = importlib.util.module_from_spec(spec); sys.argv = ["x", work]; spec.loader.exec_module(f)
+f.OUT = work
+f.time.sleep = lambda s: None
+fails = 0
+def check(name, ok):
+    global fails
+    fails += not ok
+    print(("PASS " if ok else "FAIL ") + name)
+
+# ---- ticker → TradingView symbol
+T = f.tv_symbol
+check("Xetra", T("SIE", "GY", "SIEMENS AG-REG") == "XETR:SIE")
+check("Euronext Paris / Amsterdam / Lisbon / Dublin", [T("MC", "FP"), T("ASML", "NA"), T("EDP", "PL"), T("RYA", "ID")] ==
+      ["EURONEXT:MC", "EURONEXT:ASML", "EURONEXT:EDP", "EURONEXT:RYA"])
+check("Nordic share class from OpenFIGI name", T("VOLVB", "SS", "VOLVO AB-B SHS", "Volvo AB") == "OMXSTO:VOLV_B")
+check("Nordic share class from fund name", T("NOVOB", "DC", "NOVO NORDISK A/S", "Novo Nordisk A/S, Class B") == "OMXCOP:NOVO_B")
+check("Nordic ticker without class stays whole", T("NOKIA", "FH", "NOKIA OYJ", "Nokia Oyj") == "OMXHEX:NOKIA")
+check("Nordic: a final letter that is not the class is kept", T("EQNR", "NO", "EQUINOR ASA", "Equinor ASA") == "OSL:EQNR")
+check("Toronto class with dot", T("BBD/B", "CN", "BOMBARDIER INC-B", "") == "TSX:BBD.B")
+check("Vienna, Warsaw, Australia, Brazil", [T("OMV", "AV"), T("PKN", "PW"), T("BHP", "AU"), T("PETR4", "BZ")] ==
+      ["VIE:OMV", "GPW:PKN", "ASX:BHP", "BMFBOVESPA:PETR4"])
+check("London / Tokyo / Hong Kong / Mexico left out", [T("SHEL", "LN"), T("7203", "JT"), T("700", "HK"), T("WALMEX", "MM")] == [None] * 4)
+check("odd ticker refused", T("A B$C", "GY") is None and T("", "GY") is None)
+
+# ---- fakes: SEC fund list, N-PORT filings, OpenFIGI
+HOLD = {  # fund → [(isin, name, weight, country)]
+    "IEUR": [("DE0007236101", "Siemens AG", 2.0, "DE"), ("SE0000115446", "Volvo AB, Class B", 0.5, "SE"),
+             ("GB00BP6MXD84", "Shell PLC", 3.0, "GB"), ("FR0000121014", "LVMH", 2.5, "FR")],
+    "EPOL": [("PLPKN0000018", "Orlen SA", 10.0, "PL")], "EWC": [("CA0977518616", "Bombardier Inc, Class B", 1.0, "CA")],
+    "EWZ": [("BRPETRACNPR6", "Petrobras", 9.0, "BR")], "EWA": [("AU000000BHP4", "BHP Group Ltd", 11.0, "AU")],
+    "IJH": [("US0000000001", "Mid Co", 0.4, "US"), ("US0000000002", "Other Mid", 0.3, "US")],
+    "IJR": [("US0000000003", "Small Co", 0.2, "US")], "IWB": [("US0000000001", "Mid Co", 0.1, "US")],
+    "IWM": [("US0000000004", "Tiny Co", 0.05, "US"), ("US0000000005", "Tiny Two", 0.04, "US")],
+    "IVV": [("US0378331005", "Apple Inc", 7.0, "US")], "QQQ": [("US0378331005", "Apple Inc", 9.0, "US")],
+    "FEZ": [("FR0000121014", "LVMH", 5.0, "FR")], "DAX": [("DE0007236101", "Siemens AG", 9.0, "DE")],
+}
+FIGI = {"DE0007236101": ("SIE", "GY", "SIEMENS AG-REG"), "SE0000115446": ("VOLVB", "SS", "VOLVO AB-B SHS"),
+        "GB00BP6MXD84": ("SHEL", "LN", "SHELL PLC"), "FR0000121014": ("MC", "FP", "LVMH MOET HENNESSY"),
+        "PLPKN0000018": ("PKN", "PW", "ORLEN SA"), "CA0977518616": ("BBD/B", "CN", "BOMBARDIER INC-B"),
+        "BRPETRACNPR6": ("PETR4", "BZ", "PETROBRAS - PETROLEO BRAS-PR"), "AU000000BHP4": ("BHP", "AU", "BHP GROUP LTD"),
+        "US0000000001": ("MIDC", "US", "MID CO"), "US0000000002": ("OTHM", "US", "OTHER MID"), "US0000000003": ("SMLC", "US", "SMALL CO"),
+        "US0000000004": ("TINY", "US", "TINY CO"), "US0000000005": ("TWO", "US", "TINY TWO"), "US0378331005": ("AAPL", "US", "APPLE INC")}
+SERIES = {}
+for i, etf in enumerate(HOLD): SERIES["S%09d" % i] = etf
+FUNDS = {"fields": ["cik", "seriesId", "classId", "symbol"], "data": [[1000 + i, s, "C1", etf] for s, etf in SERIES.items() for i in [0]]}
+seen_series = []
+
+def fake_sec(url, timeout=60):
+    if "company_tickers_mf.json" in url: return json.dumps(FUNDS).encode()
+    if "browse-edgar" in url:
+        ser = url.split("CIK=")[1].split("&")[0]; seen_series.append(ser)
+        return ('<feed><entry><accession-num>0000-%s</accession-num><filing-date>2026-11-28</filing-date></entry></feed>' % ser).encode()
+    if "primary_doc.xml" in url:
+        acc = url.split("/")[-2]
+        ser = next(s for s in list(SERIES) + [ix.get("series") for ix in f.INDICES.values() if ix.get("series")] if s and s in acc)
+        etf = SERIES.get(ser) or next(ix["etf"] for ix in f.INDICES.values() if ix.get("series") == ser)
+        blocks = "".join('<invstOrSec><name>%s</name><pctVal>%s</pctVal><assetCat>EC</assetCat><isin value="%s"/><invCountry>%s</invCountry></invstOrSec>'
+                         % (n, w, i, c) for i, n, w, c in HOLD[etf])
+        return ("<x><repPdDate>2026-09-30</repPdDate>%s</x>" % blocks).encode()
+    raise AssertionError("unexpected SEC url " + url)
+f.sec_get = fake_sec
+
+figi_calls = []
+def fake_get(url, ua=None, data=None, headers=None, timeout=60, tries=2):
+    assert "openfigi" in url, url
+    ids = [x["idValue"] for x in json.loads(data)]; figi_calls.append(len(ids))
+    return json.dumps([{"data": [{"ticker": FIGI[i][0], "exchCode": FIGI[i][1], "name": FIGI[i][2]}]} if i in FIGI else {"warning": "none"} for i in ids]).encode()
+f.get = fake_get
+
+# ---- members: a round whose OpenFIGI budget is used up leaves indices pending; the next round finishes them
+f.FIGI_BUDGET_S = 0
+f.members()
+m = json.load(open(work + "/members.json"))
+check("members: all 8 indices written", sorted(m["indices"]) == sorted(f.INDICES))
+check("members: OpenFIGI stopped by the round budget (pending marked)", not figi_calls and all(ix.get("pending") for ix in m["indices"].values()))
+check("members: cik stored for the MEMB source link", all(ix.get("cik") for ix in m["indices"].values()))
+f.FIGI_BUDGET_S = 999; f.FIGI_SPENT[0] = 0
+f.members()
+m = json.load(open(work + "/members.json"))
+check("members: next round resolves the rest", not any(ix.get("pending") for ix in m["indices"].values()))
+check("members: Russell 2000 tickers", [r[0] for r in m["indices"]["RTY"]["m"]] == ["TINY", "TWO"])
+calls = len(seen_series); f.members()
+check("members: nothing re-read within 24 h when complete", len(seen_series) == calls)
+
+# ---- world listings
+f.world()
+w = json.load(open(work + "/world.json"))
+syms = [r[0] for r in w["rows"]]
+check("world: charting exchanges kept", syms == sorted(["XETR:SIE", "OMXSTO:VOLV_B", "EURONEXT:MC", "GPW:PKN", "TSX:BBD.B", "BMFBOVESPA:PETR4", "ASX:BHP"]))
+check("world: London left out", not any(s.startswith("LSE:") for s in syms))
+check("world: rows shaped like symbols.json", all(len(r) == 3 and r[2] == "EQ" and r[1] for r in w["rows"]))
+check("world: per-fund lists kept out of the published file", "by_fund" not in w and os.path.exists(work + "/world-state.json"))
+
+# ---- SEC universe: US members of the six US indices + the screens files
+open("terminal.html", "w").write('x "NASDAQ:NVDA" y')
+open("industries.js", "w").write('syms: [["NYSE:BRK_B", "Berkshire"], ["XETR:SIE", "Siemens"]]')
+try:
+    u = f.edgar_universe()
+finally:
+    os.remove("terminal.html"); os.remove("industries.js")
+check("universe: index members from S&P 400/600 and Russell", {"MIDC", "OTHM", "SMLC", "TINY", "TWO", "AAPL"} <= u)
+check("universe: screen stocks from terminal.html and industries.js", {"NVDA", "BRK.B"} <= u and "SIE" not in u)
+print("%s: %d failed" % ("FAIL" if fails else "all passed", fails))
+sys.exit(1 if fails else 0)
