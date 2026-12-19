@@ -1,4 +1,4 @@
-# Sandy positioning feeds (open regulatory data only, see .github/scripts/positioning.py and docs/POSITIONING.md):
+# Sandy positioning feeds (open regulatory data only, see .github/scripts/positioning.py):
 #   short.json    FINRA short interest (twice a month), FINRA daily short-sale volume, SEC fails-to-deliver, per covered ticker
 #   own13f.json   13F holders of each covered stock, last two quarters, from the SEC's EDGAR filings
 #   13f/*.json.gz working files (one quarter's 13F holdings in covered securities), so each run only reads new filings

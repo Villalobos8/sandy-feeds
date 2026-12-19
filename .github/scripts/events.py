@@ -1,4 +1,4 @@
-"""Sandy data job, event edge (open data only, Tier A in docs/DATA-SOURCES.md).
+"""Sandy data job, event edge (open data only, Tier A of Sandy's data-source policy).
 
   events.json   IPO lock-up expiries read from the IPO prospectuses themselves (form 424B4, SEC EDGAR):
                 lock-up length in days, prospectus date, early-release terms, the sentence each value was read from.

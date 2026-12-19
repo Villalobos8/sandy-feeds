@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sandy data job, step-5 feeds (open data only, Tier A in docs/DATA-SOURCES.md).
+"""Sandy data job, step-5 feeds (open data only, Tier A of Sandy's data-source policy).
 
 Run from .github/workflows/data-feeds.yml once per round:  python .github/scripts/feeds.py out
 Each feed keeps the last good file when its source fails (a ::warning:: is printed) and refreshes

@@ -5,7 +5,7 @@ Writes out/regime-hist.json once a day:
   known = the first day the value was public (ALFRED initial release, output_type=4), so a backtest can use each value
   only from that day on. When the initial-release query fails, the current vintage is used instead (pit: false) and
   known = date + a fixed publication lag (`lag`, business days), which the page flags as an approximation.
-Series whose FRED notes carry a third-party copyright are skipped (Sandy publishes open data only, docs/DATA-SOURCES.md).
+Series whose FRED notes carry a third-party copyright are skipped (Sandy publishes open data only).
 Needs the FRED_API_KEY secret. Usage: python regime_hist.py OUTDIR
 """
 import datetime as dt
