@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sandy data job, alternative data (open, primary sources only; Tier A in docs/DATA-SOURCES.md).
+"""Sandy data job, alternative data (open, primary sources only; Tier A of Sandy's data-source policy).
 
 Run from .github/workflows/data-feeds.yml once per round, after feeds.py:  python .github/scripts/altdata.py out
 Each feed refreshes on its own interval and keeps its last good file when the source fails (::warning:: printed).

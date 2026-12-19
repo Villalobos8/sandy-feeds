@@ -4,7 +4,7 @@
 #   polymarket.json  the 500 most active open Polymarket events
 #   symbols.json     every US-listed stock and ETF (Nasdaq Trader directory), once a day
 #   rates.json       US Treasury yield curve + fed funds from FRED (needs the FRED_API_KEY secret), hourly
-# and, from .github/scripts/feeds.py (open data only, see docs/DATA-SOURCES.md):
+# and, from .github/scripts/feeds.py (open data only, per Sandy's data-source policy):
 #   crp.json         Damodaran country and equity risk premiums, checked daily
 #   macro.json       FRED US macro series (6-hourly) + IMF World Economic Outlook by country (daily)
 #   members.json     index members from ETF holdings filed with the SEC (N-PORT) + OpenFIGI tickers, daily
@@ -231,7 +231,7 @@ jobs:
 
           }
           # GitHub fires the hourly schedule only about once a day, so each run refreshes every 10 minutes for
-          # about 5h30 (measured in time, not rounds, so a slow round can't push the job past its time limit),
+          # about 5h15 (315 minutes, measured in time, not rounds, so a slow round can't push the job past its time limit),
           # then the next step starts a fresh run. The backup cron restarts the chain if a handover is ever lost.
           start=$(date +%s); i=0
           while :; do

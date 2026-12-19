@@ -7,7 +7,7 @@ for the companies Sandy covers, copied to the R2 bucket under data-pos/ by .gith
   13f/<Q>.json.gz working file of one quarter's holdings in covered securities (13F-HR information tables), reused next run
   pos-status.json this run's warnings and coverage
 
-Sources and terms (docs/DATA-SOURCES.md):
+Sources and terms (Sandy's data-source policy):
   * FINRA equity short interest and Reg SHO daily short-sale volume (cdn.finra.org files, free, no key). FINRA's API terms for
     equity data allow non-commercial redistribution with FINRA named as owner and source, free of charge: Sandy shows that line.
   * SEC fails-to-deliver data and Form 13F filings (EDGAR): US government data, public domain. The SEC asks automated clients to
