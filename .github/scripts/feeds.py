@@ -8,6 +8,7 @@ only when its file is older than its own interval, so a 10-minute round is cheap
   crp.json             Damodaran country and equity risk premiums (yearly dataset, checked daily)
   macro.json           FRED US macro series (public-domain series only) + IMF World Economic Outlook by country
   members.json         Index members from ETF holdings filed with the SEC (form N-PORT), tickers from OpenFIGI
+  world.json           Listings outside the US for the search list (fund holdings, N-PORT), exchanges that chart only
   sectors.json         S&P 500 members by sector: holdings of the 11 Select Sector SPDR ETFs (N-PORT), tickers from OpenFIGI
   edgar/<TICKER>.json  SEC XBRL company facts, trimmed to the statement lines Sandy uses (needs SEC_CONTACT)
   edgar/index.json     Which companies are covered and when each was fetched
@@ -244,23 +245,50 @@ def sec_get(url, timeout=60):
 
 
 # Index members from the holdings an ETF tracking the index files with the SEC each quarter (form N-PORT-P,
-# public for the third month of each fiscal quarter, about 60 days after it ends).
+# public for the third month of each fiscal quarter, about 60 days after it ends). "cik"/"series" may be left out:
+# fund_ids() then looks them up in SEC's fund ticker list by the ETF's ticker.
 INDICES = {
     "SPX":  {"n": "S&P 500", "etf": "IVV", "cik": 1100663, "series": "S000004310", "home": "US"},
     "NDX":  {"n": "Nasdaq-100", "etf": "QQQ", "cik": 1067839, "series": "S000101292", "home": "US"},
+    "MID":  {"n": "S&P MidCap 400", "etf": "IJH", "home": "US"},
+    "SML":  {"n": "S&P SmallCap 600", "etf": "IJR", "home": "US"},
+    "RIY":  {"n": "Russell 1000", "etf": "IWB", "home": "US"},
+    "RTY":  {"n": "Russell 2000", "etf": "IWM", "home": "US"},
     "SX5E": {"n": "Euro Stoxx 50", "etf": "FEZ", "cik": 1168164, "series": "S000006392", "home": "EU"},
     "DAX":  {"n": "DAX 40", "etf": "DAX", "cik": 1432353, "series": "S000063351", "home": "DE"},
 }
+US_INDICES = ("SPX", "NDX", "MID", "SML", "RIY", "RTY")     # their US members are covered by the SEC company data
 # ISIN country → Bloomberg exchange code preferred for the primary listing
 EXCH_OF = {"US": "US", "DE": "GY", "FR": "FP", "NL": "NA", "IT": "IM", "ES": "SM", "BE": "BB", "FI": "FH", "IE": "ID", "LU": "NA",
-           "GB": "LN", "CH": "SW", "SE": "SS", "DK": "DC", "NO": "NO", "AT": "AV", "PT": "PL"}
+           "GB": "LN", "CH": "SW", "SE": "SS", "DK": "DC", "NO": "NO", "AT": "AV", "PT": "PL", "PL": "PW", "CA": "CN", "BR": "BZ",
+           "AU": "AU"}
+
+FUND_IDS = None   # SEC fund ticker → (CIK, series id), read once per run when needed (not published)
+
+
+def fund_ids(etf):
+    global FUND_IDS
+    if FUND_IDS is None:
+        d = json.loads(sec_get("https://www.sec.gov/files/company_tickers_mf.json"))
+        f = d["fields"]; ic, iser, isym = f.index("cik"), f.index("seriesId"), f.index("symbol")
+        FUND_IDS = {r[isym]: (int(r[ic]), r[iser]) for r in d["data"] if r[isym] and r[iser]}
+    if etf not in FUND_IDS: raise KeyError("fund %s not in SEC's fund ticker list" % etf)
+    return FUND_IDS[etf]
+
+
+# OpenFIGI without a key: 25 requests a minute (10 ISINs each). New lookups stop for the round once FIGI_BUDGET_S is
+# used up; the cache keeps every answer, so a large new index (the Russell 2000) is resolved over a few rounds.
+FIGI_BUDGET_S = float(os.environ.get("FIGI_BUDGET_S", "75"))
+FIGI_SPENT = [0.0]
 
 
 def figi_map(ids):
-    """ISIN → (ticker, exchange code, name) through OpenFIGI (open symbology, no key: 25 requests/min, 10 ids each)."""
+    """ISIN → (ticker, exchange code, name) through OpenFIGI. ISINs not looked up yet are simply missing from the result."""
     cache = load("figi-cache.json", {}) or {}
-    todo = [i for i in ids if i not in cache]
+    todo = [i for i in dict.fromkeys(ids) if i not in cache]
     for k in range(0, len(todo), 10):
+        if FIGI_SPENT[0] >= FIGI_BUDGET_S: break
+        t0 = time.time()
         chunk = todo[k:k + 10]
         body = json.dumps([{"idType": "ID_ISIN", "idValue": i, "marketSecDes": "Equity"} for i in chunk]).encode()
         try:
@@ -274,44 +302,109 @@ def figi_map(ids):
                 or (rows[0] if rows else None)
             cache[isin] = [pick.get("ticker"), pick.get("exchCode"), pick.get("name")] if pick else None
         time.sleep(2.6)
+        FIGI_SPENT[0] += time.time() - t0
     save("figi-cache.json", cache)
     return cache
+
+
+def nport_fund(ix):
+    """(cik, series) of an index's or list's fund: given, or looked up by its ticker."""
+    return (ix["cik"], ix["series"]) if ix.get("cik") and ix.get("series") else fund_ids(ix["etf"])
 
 
 def members():
     if not SEC_CONTACT: return
     old = load("members.json") or {}
-    if age_h(old) < 24 and all(c in (old.get("indices") or {}) for c in INDICES): return   # retry any missing index each round
+    have = old.get("indices") or {}
+    if age_h(old) < 24 and all(c in have and not have[c].get("pending") for c in INDICES): return   # retry any missing or pending index
     out = {"fetched_at": STAMP, "source": "SEC EDGAR form N-PORT holdings of an ETF tracking each index; tickers from OpenFIGI",
-           "indices": dict(old.get("indices") or {})}
+           "indices": dict(have)}
     for code, ix in INDICES.items():
         try:
-            atom = sec_get("https://www.sec.gov/cgi-bin/browse-edgar?" + urllib.parse.urlencode(
-                {"action": "getcompany", "CIK": ix["series"], "type": "NPORT-P", "dateb": "", "owner": "include", "count": 10, "output": "atom"})).decode()
-            acc = re.search(r"<accession-num[^>]*>([^<]+)<", atom).group(1).strip()
-            filed = (re.search(r"<filing-date>([^<]+)<", atom) or [None, None])[1]
-            if (old.get("indices") or {}).get(code, {}).get("acc") == acc: continue
-            x = sec_get("https://www.sec.gov/Archives/edgar/data/%d/%s/primary_doc.xml" % (ix["cik"], acc.replace("-", "")), timeout=120).decode("utf8", "replace")
-            asof = (re.search(r"<repPdDate>([^<]+)<", x) or [None, None])[1]
-            rows = []
-            for blk in re.findall(r"<invstOrSec>(.*?)</invstOrSec>", x, re.S):
-                g = lambda t: html.unescape((re.search(r"<%s>([^<]*)</%s>" % (t, t), blk) or [None, ""])[1])   # XML text: &amp; → &
-                if g("assetCat") != "EC": continue
-                isin = (re.search(r'<isin value="([^"]+)"', blk) or [None, None])[1]
-                rows.append({"isin": isin, "n": g("name"), "w": rnd(g("pctVal"), 4), "v": rnd(g("valUSD"), 0), "c": g("invCountry")})
-            fig = figi_map([r["isin"] for r in rows if r["isin"]])
+            cik, series = nport_fund(ix)
+            acc, filed, rows_of = nport(cik, series)
+            if have.get(code, {}).get("acc") == acc and not have[code].get("pending"): continue
+            asof, rows = rows_of()
+            fig = figi_map([r[0] for r in rows if r[0]])
+            pending = sum(1 for r in rows if r[0] and r[0] not in fig)
             mem = []
-            for r in sorted(rows, key=lambda r: -(r["w"] or 0)):
-                f = fig.get(r["isin"]) if r["isin"] else None
-                mem.append([f[0] if f else None, f[1] if f else None, r["n"], r["w"], r["isin"], r["c"]])
-            out["indices"][code] = {"n": ix["n"], "etf": ix["etf"], "acc": acc, "asof": asof, "filed": filed, "count": len(mem),
-                                    "cols": ["ticker", "exch", "name", "weight_pct", "isin", "country"], "m": mem}
-            log("Members %s ok: %d holdings as of %s" % (code, len(mem), asof))
+            for isin, name, w, c in sorted(rows, key=lambda r: -(r[2] or 0)):
+                f = fig.get(isin) if isin else None
+                mem.append([f[0] if f else None, f[1] if f else None, name, w, isin, c])
+            out["indices"][code] = {"n": ix["n"], "etf": ix["etf"], "cik": cik, "acc": acc, "asof": asof, "filed": filed, "count": len(mem),
+                                    "cols": ["ticker", "exch", "name", "weight_pct", "isin", "country"], "m": mem,
+                                    **({"pending": pending} if pending else {})}
+            log("Members %s ok: %d holdings as of %s%s" % (code, len(mem), asof, ", %d tickers still to look up" % pending if pending else ""))
         except Exception as e:
             warn("Index members %s failed, keeping previous list: %s" % (code, e))
     for ix in out["indices"].values():          # lists kept from before the parser unescaped XML text ("Eli Lilly &amp; Co.")
         for r in ix.get("m") or []: r[2] = html.unescape(r[2]) if isinstance(r[2], str) else r[2]
     save("members.json", out)
+
+
+# Listings outside the US for the search list: holdings of US-registered funds that hold those markets (N-PORT), each
+# ISIN mapped to its home listing (OpenFIGI) and written as a TradingView symbol. Only exchanges whose charts the free
+# TradingView widgets show are kept (checked 2026-12-19 with sandy-terminal's tools/check_symbols.py; London, Tokyo,
+# Hong Kong, Korea, Taiwan, India, Singapore and Mexico answer "Permission denied", so they are left out).
+WORLD_FUNDS = {"IEUR": "Europe", "EPOL": "Poland", "EWC": "Canada", "EWZ": "Brazil", "EWA": "Australia"}
+TV_PREFIX = {"GY": "XETR", "GR": "XETR", "FP": "EURONEXT", "NA": "EURONEXT", "BB": "EURONEXT", "PL": "EURONEXT", "ID": "EURONEXT",
+             "IM": "MIL", "SM": "BME", "SW": "SIX", "SE": "SIX", "VX": "SIX", "SS": "OMXSTO", "DC": "OMXCOP", "FH": "OMXHEX",
+             "NO": "OSL", "AV": "VIE", "PW": "GPW", "CN": "TSX", "CT": "TSX", "BZ": "BMFBOVESPA", "BS": "BMFBOVESPA",
+             "AU": "ASX", "AT": "ASX"}
+NORDIC = {"SS", "DC", "FH", "NO"}
+SHARE_CLASS = re.compile(r"(?:\bclass|\bser(?:ies)?\.?|-|\s)\s*([ABCDR])(?:\s*(?:shs|shares|share|free))?\s*$", re.I)
+
+
+def tv_symbol(ticker, exch, *names):
+    """Bloomberg-style ticker + exchange code (OpenFIGI) → TradingView symbol, or None when its exchange doesn't chart."""
+    pre = TV_PREFIX.get(exch)
+    if not pre or not ticker: return None
+    t = ticker.strip().upper()
+    if exch in NORDIC:
+        # Bloomberg writes share classes joined (VOLVB, NOVOB), TradingView with an underscore (VOLV_B, NOVO_B)
+        t = t.replace("/", "_").replace(" ", "_")
+        m = next((x for x in (SHARE_CLASS.search(n or "") for n in names) if x), None)   # OpenFIGI's name first
+        if "_" not in t and m and len(t) > 2 and t.endswith(m.group(1).upper()): t = t[:-1] + "_" + t[-1]
+    elif exch in ("CN", "CT"):
+        t = t.replace("/", ".").replace(" ", ".")         # BBD/B → BBD.B
+    else:
+        t = t.replace("/", "_").replace(" ", "_")
+    return pre + ":" + t if re.fullmatch(r"[A-Z0-9][A-Z0-9._]{0,14}", t) else None
+
+
+def world():
+    if not SEC_CONTACT: return
+    old = load("world-state.json") or {}            # per-fund lists, kept apart so world.json stays small for browsers
+    funds = old.get("funds") or {}
+    if age_h(old) < 24 and all(f in funds and not funds[f].get("pending") for f in WORLD_FUNDS): return
+    rows_by = dict(old.get("by_fund") or {})
+    for etf, region in WORLD_FUNDS.items():
+        try:
+            cik, series = fund_ids(etf)
+            acc, filed, rows_of = nport(cik, series)
+            if (funds.get(etf) or {}).get("acc") == acc and not funds[etf].get("pending"): continue
+            asof, rows = rows_of()
+            fig = figi_map([r[0] for r in rows if r[0]])
+            pending = sum(1 for r in rows if r[0] and r[0] not in fig)
+            keep = []
+            for isin, name, w, c in rows:
+                f = fig.get(isin) if isin else None
+                sym = tv_symbol(f[0], f[1], f[2], name) if f else None
+                if sym: keep.append([sym, name, "EQ"])
+            rows_by[etf] = keep
+            funds[etf] = {"region": region, "acc": acc, "asof": asof, "filed": filed, "holdings": len(rows), "kept": len(keep),
+                          **({"pending": pending} if pending else {})}
+            log("World listings %s ok: %d of %d holdings kept%s" % (etf, len(keep), len(rows), ", %d still to look up" % pending if pending else ""))
+        except Exception as e:
+            warn("World listings %s failed, keeping previous list: %s" % (etf, e))
+    seen, out = set(), []
+    for etf in WORLD_FUNDS:
+        for r in rows_by.get(etf) or []:
+            if r[0] not in seen: seen.add(r[0]); out.append(r)
+    save("world-state.json", {"fetched_at": STAMP, "funds": funds, "by_fund": rows_by})
+    save("world.json", {"fetched_at": STAMP, "date": NOW.strftime("%Y-%m-%d"),
+                        "source": "Holdings of US-registered funds (SEC EDGAR form N-PORT: %s); home listings from OpenFIGI" % ", ".join(WORLD_FUNDS),
+                        "funds": {k: {x: v[x] for x in ("region", "asof", "kept") if x in v} for k, v in funds.items()}, "rows": sorted(out)})
 
 
 # Sector members: holdings of the 11 Select Sector SPDR ETFs (one series each of the Select Sector SPDR Trust), the
@@ -579,15 +672,18 @@ def trim_facts(j):
 
 
 def edgar_universe():
-    """Companies covered: index members (S&P 500, Nasdaq-100) and every US stock on Sandy's screens."""
+    """Companies covered: US members of the US indices (S&P 500, Nasdaq-100, S&P 400 and 600, Russell 1000 and 2000)
+    and every US stock on Sandy's screens (terminal.html and assets/industries.js, downloaded by the workflow)."""
     tick = set()
-    for code in ("SPX", "NDX"):
-        for m in ((load("members.json") or {}).get("indices", {}).get(code, {}) or {}).get("m", []):
+    ixs = (load("members.json") or {}).get("indices", {})
+    for code in US_INDICES:
+        for m in (ixs.get(code, {}) or {}).get("m", []):
             if m[0] and m[1] == "US": tick.add(m[0].replace("/", ".").replace(" ", "."))
-    try:
-        with open("terminal.html") as f: page = f.read()
-        tick |= {t.replace("_", ".") for t in re.findall(r'"(?:NASDAQ|NYSE|AMEX|CBOE):([A-Z][A-Z._]{0,6})"', page)}
-    except Exception: pass
+    for page in ("terminal.html", "industries.js"):
+        try:
+            with open(page, encoding="utf-8") as f: text = f.read()
+            tick |= {t.replace("_", ".") for t in re.findall(r'"(?:NASDAQ|NYSE|AMEX|CBOE):([A-Z][A-Z._]{0,6})"', text)}
+        except Exception: pass
     return tick
 
 
@@ -712,7 +808,7 @@ def filings():
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-    for feed in (crp, macro, members, sectors, edgar, filings):
+    for feed in (crp, macro, members, sectors, world, edgar, filings):
         try: feed()
         except Exception as e: warn("%s feed crashed: %s: %s" % (feed.__name__, type(e).__name__, e))
     save("feeds-status.json", {"fetched_at": STAMP, "sec_contact_set": bool(SEC_CONTACT),

@@ -7,9 +7,11 @@
 # and, from .github/scripts/feeds.py (open data only, per Sandy's data-source policy):
 #   crp.json         Damodaran country and equity risk premiums, checked daily
 #   macro.json       FRED US macro series (6-hourly) + IMF World Economic Outlook by country (daily)
-#   members.json     index members from ETF holdings filed with the SEC (N-PORT) + OpenFIGI tickers, daily
+#   members.json     index members from ETF holdings filed with the SEC (N-PORT) + OpenFIGI tickers, daily: S&P 500,
+#                    Nasdaq-100, S&P 400 and 600, Russell 1000 and 2000, Euro Stoxx 50, DAX
+#   world.json       stocks outside the US for the search list (fund holdings, N-PORT + OpenFIGI), exchanges that chart only
 #   sectors.json     S&P 500 members by sector from the Select Sector SPDR ETFs' N-PORT holdings, daily
-#   edgar/*.json     SEC XBRL company facts for S&P 500, Nasdaq-100 and screen stocks, each refreshed daily
+#   edgar/*.json     SEC XBRL company facts for the US index members above and screen stocks, each refreshed daily
 #   regime-hist.json FRED series of the MACRO regime as first published (ALFRED initial releases), daily, for RBT
 #   filings.json     live SEC filings stream (EDGAR latest filings) for those companies, every ~10 minutes
 #   events.json      IPO lock-up expiries read from SEC 424B4 prospectuses (.github/scripts/events.py), every 6 hours
@@ -102,6 +104,8 @@ jobs:
           # The stocks on Sandy's screens (feeds.py adds them to SEC coverage): read from the site's terminal page.
           curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/terminal.html" -o terminal.html \
             || echo "::warning::could not read the site's terminal page: SEC coverage is index members only this run"
+          curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/assets/industries.js" -o industries.js \
+            || rm -f industries.js   # the industry screens; until the site has them, terminal.html alone
           refresh() {
             set -uo pipefail
             mkdir -p out
