@@ -26,6 +26,7 @@ check("Euronext Paris / Amsterdam / Lisbon / Dublin", [T("MC", "FP"), T("ASML", 
 check("Nordic share class from OpenFIGI name", T("VOLVB", "SS", "VOLVO AB-B SHS", "Volvo AB") == "OMXSTO:VOLV_B")
 check("Helsinki share class stays joined", T("KESKOB", "FH", "KESKO OYJ-B SHS", "Kesko Oyj") == "OMXHEX:KESKOB" and T("METSB", "FH", "METSA BOARD OYJ-B") == "OMXHEX:METSB")
 check("Helsinki plain ticker", T("FORTUM", "FH", "FORTUM OYJ") == "OMXHEX:FORTUM")
+check("one-off TradingView name (Nordea in Helsinki)", T("NDA", "FH", "NORDEA BANK ABP") == "OMXHEX:NDA_FI")
 check("Nordic share class from fund name", T("NOVOB", "DC", "NOVO NORDISK A/S", "Novo Nordisk A/S, Class B") == "OMXCOP:NOVO_B")
 check("Nordic ticker without class stays whole", T("NOKIA", "FH", "NOKIA OYJ", "Nokia Oyj") == "OMXHEX:NOKIA")
 check("Nordic: a final letter that is not the class is kept", T("EQNR", "NO", "EQUINOR ASA", "Equinor ASA") == "OSL:EQNR")

@@ -352,7 +352,10 @@ TV_PREFIX = {"GY": "XETR", "GR": "XETR", "FP": "EURONEXT", "NA": "EURONEXT", "BB
              "NO": "OSL", "AV": "VIE", "PW": "GPW", "CN": "TSX", "CT": "TSX", "BZ": "BMFBOVESPA", "BS": "BMFBOVESPA",
              "AU": "ASX", "AT": "ASX"}
 NORDIC = {"SS", "DC", "NO"}
-WORLD_MAP = 2   # bump when tv_symbol() changes: world() then re-maps every fund from the OpenFIGI cache
+# One-off TradingView names (checked with sandy-terminal tools/check_symbols.py): Nordea, listed in three Nordic markets,
+# carries a country suffix on each.
+TV_FIX = {"OMXHEX:NDA": "OMXHEX:NDA_FI"}
+WORLD_MAP = 3   # bump when tv_symbol() or TV_FIX changes: world() then re-maps every fund from the OpenFIGI cache
 SHARE_CLASS = re.compile(r"(?:\bclass|\bser(?:ies)?\.?|-|\s)\s*([ABCDR])(?:\s*(?:shs|shares|share|free))?\s*$", re.I)
 
 
@@ -372,7 +375,8 @@ def tv_symbol(ticker, exch, *names):
         t = t.replace("/", ".").replace(" ", ".")         # BBD/B → BBD.B
     else:
         t = t.replace("/", "_").replace(" ", "_")
-    return pre + ":" + t if re.fullmatch(r"[A-Z0-9][A-Z0-9._]{0,14}", t) else None
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9._]{0,14}", t): return None
+    return TV_FIX.get(pre + ":" + t, pre + ":" + t)
 
 
 def world():
