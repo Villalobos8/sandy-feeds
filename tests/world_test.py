@@ -24,6 +24,8 @@ check("Xetra", T("SIE", "GY", "SIEMENS AG-REG") == "XETR:SIE")
 check("Euronext Paris / Amsterdam / Lisbon / Dublin", [T("MC", "FP"), T("ASML", "NA"), T("EDP", "PL"), T("RYA", "ID")] ==
       ["EURONEXT:MC", "EURONEXT:ASML", "EURONEXT:EDP", "EURONEXT:RYA"])
 check("Nordic share class from OpenFIGI name", T("VOLVB", "SS", "VOLVO AB-B SHS", "Volvo AB") == "OMXSTO:VOLV_B")
+check("Helsinki share class stays joined", T("KESKOB", "FH", "KESKO OYJ-B SHS", "Kesko Oyj") == "OMXHEX:KESKOB" and T("METSB", "FH", "METSA BOARD OYJ-B") == "OMXHEX:METSB")
+check("Helsinki plain ticker", T("FORTUM", "FH", "FORTUM OYJ") == "OMXHEX:FORTUM")
 check("Nordic share class from fund name", T("NOVOB", "DC", "NOVO NORDISK A/S", "Novo Nordisk A/S, Class B") == "OMXCOP:NOVO_B")
 check("Nordic ticker without class stays whole", T("NOKIA", "FH", "NOKIA OYJ", "Nokia Oyj") == "OMXHEX:NOKIA")
 check("Nordic: a final letter that is not the class is kept", T("EQNR", "NO", "EQUINOR ASA", "Equinor ASA") == "OSL:EQNR")
@@ -101,6 +103,13 @@ check("world: charting exchanges kept", syms == sorted(["XETR:SIE", "OMXSTO:VOLV
 check("world: London left out", not any(s.startswith("LSE:") for s in syms))
 check("world: rows shaped like symbols.json", all(len(r) == 3 and r[2] == "EQ" and r[1] for r in w["rows"]))
 check("world: per-fund lists kept out of the published file", "by_fund" not in w and os.path.exists(work + "/world-state.json"))
+calls = len(seen_series); f.world()
+check("world: nothing re-read within 24 h when complete", len(seen_series) == calls)
+st = json.load(open(work + "/world-state.json")); st["map"] = f.WORLD_MAP - 1; st["by_fund"] = {k: [["OLD:X", "old", "EQ"]] for k in st["by_fund"]}
+json.dump(st, open(work + "/world-state.json", "w"))
+figi_before = len(figi_calls); f.world()
+w2 = json.load(open(work + "/world.json"))
+check("world: a new mapping version re-maps every fund, from the OpenFIGI cache", [r[0] for r in w2["rows"]] == syms and len(figi_calls) == figi_before)
 
 # ---- SEC universe: US members of the six US indices + the screens files
 open("terminal.html", "w").write('x "NASDAQ:NVDA" y')

@@ -351,7 +351,8 @@ TV_PREFIX = {"GY": "XETR", "GR": "XETR", "FP": "EURONEXT", "NA": "EURONEXT", "BB
              "IM": "MIL", "SM": "BME", "SW": "SIX", "SE": "SIX", "VX": "SIX", "SS": "OMXSTO", "DC": "OMXCOP", "FH": "OMXHEX",
              "NO": "OSL", "AV": "VIE", "PW": "GPW", "CN": "TSX", "CT": "TSX", "BZ": "BMFBOVESPA", "BS": "BMFBOVESPA",
              "AU": "ASX", "AT": "ASX"}
-NORDIC = {"SS", "DC", "FH", "NO"}
+NORDIC = {"SS", "DC", "NO"}
+WORLD_MAP = 2   # bump when tv_symbol() changes: world() then re-maps every fund from the OpenFIGI cache
 SHARE_CLASS = re.compile(r"(?:\bclass|\bser(?:ies)?\.?|-|\s)\s*([ABCDR])(?:\s*(?:shs|shares|share|free))?\s*$", re.I)
 
 
@@ -365,6 +366,8 @@ def tv_symbol(ticker, exch, *names):
         t = t.replace("/", "_").replace(" ", "_")
         m = next((x for x in (SHARE_CLASS.search(n or "") for n in names) if x), None)   # OpenFIGI's name first
         if "_" not in t and m and len(t) > 2 and t.endswith(m.group(1).upper()): t = t[:-1] + "_" + t[-1]
+    elif exch == "FH":
+        t = t.replace("/", "").replace(" ", "")           # Helsinki keeps share classes joined: KESKOB, METSB (not KESKO_B)
     elif exch in ("CN", "CT"):
         t = t.replace("/", ".").replace(" ", ".")         # BBD/B → BBD.B
     else:
@@ -376,13 +379,14 @@ def world():
     if not SEC_CONTACT: return
     old = load("world-state.json") or {}            # per-fund lists, kept apart so world.json stays small for browsers
     funds = old.get("funds") or {}
-    if age_h(old) < 24 and all(f in funds and not funds[f].get("pending") for f in WORLD_FUNDS): return
+    fresh = old.get("map") == WORLD_MAP
+    if fresh and age_h(old) < 24 and all(f in funds and not funds[f].get("pending") for f in WORLD_FUNDS): return
     rows_by = dict(old.get("by_fund") or {})
     for etf, region in WORLD_FUNDS.items():
         try:
             cik, series = fund_ids(etf)
             acc, filed, rows_of = nport(cik, series)
-            if (funds.get(etf) or {}).get("acc") == acc and not funds[etf].get("pending"): continue
+            if fresh and (funds.get(etf) or {}).get("acc") == acc and not funds[etf].get("pending"): continue
             asof, rows = rows_of()
             fig = figi_map([r[0] for r in rows if r[0]])
             pending = sum(1 for r in rows if r[0] and r[0] not in fig)
@@ -401,7 +405,7 @@ def world():
     for etf in WORLD_FUNDS:
         for r in rows_by.get(etf) or []:
             if r[0] not in seen: seen.add(r[0]); out.append(r)
-    save("world-state.json", {"fetched_at": STAMP, "funds": funds, "by_fund": rows_by})
+    save("world-state.json", {"fetched_at": STAMP, "map": WORLD_MAP, "funds": funds, "by_fund": rows_by})
     save("world.json", {"fetched_at": STAMP, "date": NOW.strftime("%Y-%m-%d"),
                         "source": "Holdings of US-registered funds (SEC EDGAR form N-PORT: %s); home listings from OpenFIGI" % ", ".join(WORLD_FUNDS),
                         "funds": {k: {x: v[x] for x in ("region", "asof", "kept") if x in v} for k, v in funds.items()}, "rows": sorted(out)})
