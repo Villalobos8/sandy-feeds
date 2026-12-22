@@ -10,6 +10,7 @@
 #   members.json     index members from ETF holdings filed with the SEC (N-PORT) + OpenFIGI tickers, daily: S&P 500,
 #                    Nasdaq-100, S&P 400 and 600, Russell 1000 and 2000, Euro Stoxx 50, DAX
 #   world.json       stocks outside the US for the search list (fund holdings, N-PORT + OpenFIGI), exchanges that chart only
+#   europe/*.json    European annual reports (ESEF, filings.xbrl.org; LEIs from GLEIF) in the SEC files' shape, weekly look
 #   sectors.json     S&P 500 members by sector from the Select Sector SPDR ETFs' N-PORT holdings, daily
 #   edgar/*.json     SEC XBRL company facts for the US index members above and screen stocks, each refreshed daily
 #   regime-hist.json FRED series of the MACRO regime as first published (ALFRED initial releases), daily, for RBT
@@ -101,6 +102,11 @@ jobs:
             [ "$try" = 1 ] && sleep 60
           done
           [ "$restored" = 1 ] || echo "::warning::could not restore the last published data from R2: nothing is published until a restore succeeds"
+          # Private state (prefix "private", never served by the site): the stocks the site asked to cover and their state.
+          # Published back only after a full restore, or when nothing was ever published there (r2sync exit 3).
+          mkdir -p priv; privok=0
+          pullpriv() { local rc=0; r2sync --pull priv private || rc=$?; if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then privok=1; fi; }
+          pullpriv
           # The stocks on Sandy's screens (feeds.py adds them to SEC coverage): read from the site's terminal page.
           curl -fsSL --max-time 30 -A "sandy-feeds" "$SANDY_SITE/terminal.html" -o terminal.html \
             || echo "::warning::could not read the site's terminal page: SEC coverage is index members only this run"
@@ -218,7 +224,9 @@ jobs:
             fi
 
             # Step-5 feeds: Damodaran CRP, FRED/IMF macro, index members, SEC company facts (each keeps its last good file)
-            python .github/scripts/feeds.py out || echo "::warning::feeds.py failed"
+            # Coverage requests written by the site (requests/cover.json, outside the public prefixes): symbols only
+            r2sync --get requests/cover.json cover.json || echo "::warning::coverage requests not read: last round's list is used"
+            python .github/scripts/feeds.py out priv || echo "::warning::feeds.py failed"
             # Event edge: IPO lock-up expiries from SEC 424B4 prospectuses (events.json, every 6 hours)
             python .github/scripts/events.py out || echo "::warning::events.py failed"
             # Alternative data: Wikipedia attention, Congress trades, TSA checkpoint numbers (alt/*.json)
@@ -242,9 +250,11 @@ jobs:
             i=$((i + 1)); t0=$(date +%s)
             echo "::group::Round $i"
             if [ "$restored" != 1 ] && r2sync --pull out data; then restored=1; echo "R2 restore succeeded in round $i"; fi
+            if [ "$privok" != 1 ]; then pullpriv; fi
             refresh
             if [ "$restored" = 1 ]; then
               r2sync out data || echo "::warning::R2 copy failed in round $i"   # only changed files; logs counts only
+              if [ "$privok" = 1 ]; then r2sync priv private || echo "::warning::private state copy failed in round $i"; fi
             else
               echo "::warning::round $i not published: no full restore from R2 yet"
             fi

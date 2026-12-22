@@ -59,6 +59,54 @@ def get(url, ua=UA, data=None, headers=None, timeout=60, tries=2):
 def path(name): return os.path.join(OUT, name)
 
 
+# Private state: a second folder the workflow syncs to the bucket's "private" prefix, which the site never serves (only
+# data/ and data-pos/ are public). It holds what must not be public: the stocks the site asked to cover (prospects) and
+# their state. Everything in OUT is published.
+PRIV = sys.argv[2] if len(sys.argv) > 2 else "priv"
+def ppath(name): return os.path.join(PRIV, name)
+
+
+def pload(name, default=None):
+    try:
+        with open(ppath(name)) as f: return json.load(f)
+    except Exception: return default
+
+
+def psave(name, obj):
+    p = ppath(name); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with open(p + ".tmp", "w") as f: json.dump(obj, f, separators=(",", ":"), ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+
+
+# Coverage requests from the site (worker writes requests/cover.json in the bucket, outside the public prefixes; the
+# workflow downloads it as cover.json): {"symbols": [["XETR:SIE", "DE0007236101"], ["NASDAQ:XYZ", ""], ...]}, symbols
+# only, no labels. US symbols join the SEC company data, European ones the ESEF annual reports. Requested-only stocks
+# are kept out of every public list (edgar/index.json, europe/index.json, filings stream, world.json).
+US_PRE = ("NASDAQ", "NYSE", "AMEX", "CBOE")
+ISIN_RE = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
+SYM_RE = re.compile(r"([A-Z_]{2,12}):([A-Z0-9][A-Z0-9._]{0,14})")
+REQ = None   # (US tickers, {European symbol: ISIN or ""}), read once per run
+
+
+def requests_():
+    global REQ
+    if REQ is not None: return REQ
+    us, eu = set(), {}
+    try:
+        with open("cover.json", encoding="utf-8") as f: rows = (json.load(f) or {}).get("symbols") or []
+    except FileNotFoundError: rows = []
+    except Exception as e: rows = []; warn("coverage requests unreadable: %s" % type(e).__name__)
+    for r in rows[:500]:
+        sym = str((r or [""])[0] if isinstance(r, list) else r).upper()
+        isin = str(r[1] if isinstance(r, list) and len(r) > 1 and r[1] else "").upper()
+        m = SYM_RE.fullmatch(sym)
+        if not m: continue
+        if m.group(1) in US_PRE: us.add(m.group(2).replace("_", "."))
+        elif m.group(1) in EU_EXCH: eu[sym] = isin if ISIN_RE.fullmatch(isin) else ""
+    REQ = (us, eu)
+    return REQ
+
+
 def load(name, default=None):
     try:
         with open(path(name)) as f: return json.load(f)
@@ -355,7 +403,7 @@ NORDIC = {"SS", "DC", "NO"}
 # One-off TradingView names (checked with sandy-terminal tools/check_symbols.py): Nordea, listed in three Nordic markets,
 # carries a country suffix on each.
 TV_FIX = {"OMXHEX:NDA": "OMXHEX:NDA_FI"}
-WORLD_MAP = 3   # bump when tv_symbol() or TV_FIX changes: world() then re-maps every fund from the OpenFIGI cache
+WORLD_MAP = 4   # bump when tv_symbol() or TV_FIX changes: world() then re-maps every fund from the OpenFIGI cache
 SHARE_CLASS = re.compile(r"(?:\bclass|\bser(?:ies)?\.?|-|\s)\s*([ABCDR])(?:\s*(?:shs|shares|share|free))?\s*$", re.I)
 
 
@@ -398,7 +446,7 @@ def world():
             for isin, name, w, c in rows:
                 f = fig.get(isin) if isin else None
                 sym = tv_symbol(f[0], f[1], f[2], name) if f else None
-                if sym: keep.append([sym, name, "EQ"])
+                if sym: keep.append([sym, name, "EQ", isin])
             rows_by[etf] = keep
             funds[etf] = {"region": region, "acc": acc, "asof": asof, "filed": filed, "holdings": len(rows), "kept": len(keep),
                           **({"pending": pending} if pending else {})}
@@ -408,11 +456,178 @@ def world():
     seen, out = set(), []
     for etf in WORLD_FUNDS:
         for r in rows_by.get(etf) or []:
-            if r[0] not in seen: seen.add(r[0]); out.append(r)
+            if r[0] not in seen: seen.add(r[0]); out.append(r[:3])
     save("world-state.json", {"fetched_at": STAMP, "map": WORLD_MAP, "funds": funds, "by_fund": rows_by})
     save("world.json", {"fetched_at": STAMP, "date": NOW.strftime("%Y-%m-%d"),
                         "source": "Holdings of US-registered funds (SEC EDGAR form N-PORT: %s); home listings from OpenFIGI" % ", ".join(WORLD_FUNDS),
                         "funds": {k: {x: v[x] for x in ("region", "asof", "kept") if x in v} for k, v in funds.items()}, "rows": sorted(out)})
+
+
+# European financials: annual reports in the EU's machine-readable format (ESEF, iXBRL; UK: UKSEF), collected by XBRL
+# International at filings.xbrl.org ("At present, there are no restrictions on the ways that the data can be used";
+# robots.txt Crawl-delay 2). A stock's ISIN gives its LEI (GLEIF, LEI data under CC0), the LEI its reports. Each report's
+# xBRL-JSON (every tagged fact) is cut down to the same lines and file shape as the SEC company files (IFRS_LINES), so
+# the site's financial functions read both. Each report holds its year and the year before; the latest REPORTS reports are
+# kept, the newer report winning for a period both show (restatements). Not collected there: Germany, Ireland;
+# Switzerland is outside the scheme. Those are marked and looked at again after a month.
+#   europe/<EXCH>-<TICKER>.json   {t, sym, lei, name, src: "esef", cur, docs{end: [id, added, "ESEF", viewer]}, f{LINE: {u, y, i}}}
+#   europe/index.json             public stocks only: covered[], companies{sym: {lei, at, reports[], none}}
+EU_EXCH = {"XETR", "EURONEXT", "MIL", "BME", "SIX", "OMXSTO", "OMXCOP", "OMXHEX", "OSL", "VIE", "GPW"}
+XBRL_API, GLEIF_API = "https://filings.xbrl.org", "https://api.gleif.org/api/v1"
+EU_UA = "sandy-feeds/1.0 (personal research; github.com/%s)" % REPO
+EUROPE_BUDGET_S = float(os.environ.get("EUROPE_BUDGET_S", "90"))   # per round; the rest waits for the next round
+EUROPE_GAP_S = float(os.environ.get("EUROPE_GAP_S", "2"))            # between requests (filings.xbrl.org Crawl-delay 2)
+REPORTS = 3
+EUROPE_V = 1          # file version: a change re-reads every company
+_last_req = [0.0]
+
+
+def eu_get(url):
+    wait = _last_req[0] + EUROPE_GAP_S - time.time()
+    if wait > 0: time.sleep(wait)
+    try: return get(url, ua=EU_UA, headers={"Accept": "application/json, application/vnd.api+json"}, timeout=90)
+    finally: _last_req[0] = time.time()
+
+
+def xbrl_day(s, instant):
+    """xBRL-JSON periods end at midnight after the last day: "2026-01-01T00:00:00" is 31 Dec 2025."""
+    d = dt.date.fromisoformat(s[:10])
+    return (d - dt.timedelta(days=1)).isoformat() if s[10:] in ("T00:00:00", "T24:00:00", "") or instant else d.isoformat()
+
+
+def esef_lines(j):
+    """xBRL-JSON of one report → (lines {LINE: {"u", "y": {end: v}, "i": {end: v}}}, currency, main period end).
+    Facts with dimensions beyond the period and unit (segments, parent-only statements) are left out."""
+    plain, curs = {}, {}
+    for f in (j.get("facts") or {}).values():
+        dm = f.get("dimensions") or {}
+        con = str(dm.get("concept", ""))
+        if not con.startswith("ifrs-full:") or set(dm) - {"concept", "entity", "period", "unit", "language"}: continue
+        try: v = float(f.get("value"))
+        except (TypeError, ValueError): continue
+        unit = str(dm.get("unit") or "").replace("iso4217:", "").replace("xbrli:", "")
+        if re.fullmatch(r"[A-Z]{3}", unit): curs[unit] = curs.get(unit, 0) + 1
+        per = str(dm.get("period", ""))
+        plain.setdefault(con[10:], []).append((per, unit, v))
+    cur = max(curs, key=curs.get) if curs else None
+    out, main = {}, None
+    for name, kind, tags in IFRS_LINES:
+        unit_seen, vals = None, {}
+        for tag in tags:
+            for per, unit, v in plain.get(tag, []):
+                if unit not in (cur, (cur or "") + "/shares", "shares"): continue
+                if unit_seen and unit != unit_seen: continue
+                if kind == "i":
+                    if "/" in per: continue
+                    end = xbrl_day(per, True)
+                else:
+                    if "/" not in per: continue
+                    a, b = per.split("/")
+                    end = xbrl_day(b, False)
+                    n = days(a[:10], end)
+                    if not 350 <= n <= 380: continue                          # a fiscal year (no half-years)
+                    main = max(main or end, end)
+                if end in vals: continue                                      # first tag in the list wins
+                unit_seen = unit_seen or unit
+                vals[end] = v
+        if vals: out[name] = {"u": unit_seen, ("i" if kind == "i" else "y"): vals}
+    return out, cur, main
+
+
+def esef_merge(old, lines, cur, rank):
+    """Adds one report's lines to the company file's f; a report of a later period (rank) wins for a period both show."""
+    f, ranks = old.setdefault("f", {}), old.setdefault("_rank", {})
+    for name, d in lines.items():
+        k = "i" if "i" in d else "y"
+        cur_line = f.setdefault(name, {"u": d["u"], k: []})
+        if cur_line.get("u") != d["u"]: continue
+        have = dict(cur_line.get(k) or [])
+        for end, v in d[k].items():
+            key = name + "|" + k + "|" + end
+            if end not in have or rank >= ranks.get(key, ""):
+                have[end] = rnd(v); ranks[key] = rank
+        cur_line[k] = [[e, have[e]] for e in sorted(have)][-(YEARS if k == "y" else QUARTERS + 4):]
+    old["cur"] = old.get("cur") or cur
+
+
+def europe():
+    t0 = time.time()
+    req_eu = requests_()[1]
+    state = load("world-state.json") or {}
+    isin_of = {r[0]: r[3] for rows in (state.get("by_fund") or {}).values() for r in rows if len(r) > 3 and r[3]}
+    public = {s_: i for s_, i in isin_of.items() if s_.split(":")[0] in EU_EXCH}
+    priv_only = {s_: i for s_, i in req_eu.items() if s_ not in public}
+    want = dict(public); want.update({s_: i for s_, i in priv_only.items() if i})
+    idx = load("europe/index.json") or {}
+    comp = dict(idx.get("companies") or {})
+    comp.update((pload("europe-private.json") or {}).get("companies") or {})
+
+    def due(s_):
+        c = comp.get(s_) or {}
+        if c.get("v") != EUROPE_V: return True
+        if not c.get("none") and not os.path.exists(path("europe/%s.json" % s_.replace(":", "-"))): return True   # file lost
+        return age_h(c, "at") > (24 * 30 if c.get("none") else 24 * 7)        # reports are yearly: a weekly look is enough
+    order = sorted((s_ for s_ in want if due(s_)), key=lambda s_: (s_ not in priv_only, (comp.get(s_) or {}).get("v") == EUROPE_V,
+                                                                    (comp.get(s_) or {}).get("at", "")))
+    done = none = fail = 0
+    for s_ in order:
+        if time.time() - t0 > EUROPE_BUDGET_S: break
+        c = dict(comp.get(s_) or {})
+        if c.get("v") != EUROPE_V: c = {k: c[k] for k in ("lei", "name") if k in c}
+        try:
+            if not c.get("lei"):
+                g = json.loads(eu_get(GLEIF_API + "/lei-records?filter%5Bisin%5D=" + want[s_]))
+                rec = (g.get("data") or [None])[0]
+                if not rec:
+                    comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no LEI"}; none += 1; continue
+                c["lei"] = rec["id"]
+                c["name"] = (((rec.get("attributes") or {}).get("entity") or {}).get("legalName") or {}).get("name", "")
+            lst = json.loads(eu_get(XBRL_API + "/api/entities/%s/filings" % c["lei"]))
+            reps = [r["attributes"] for r in lst.get("data") or [] if (r.get("attributes") or {}).get("json_url")]
+            reps.sort(key=lambda a: (a.get("period_end") or "", a.get("date_added") or ""))
+            latest = {}
+            for a in reps: latest[a.get("period_end")] = a                     # one report a period: the newest added
+            reps = sorted(latest.values(), key=lambda a: a.get("period_end") or "")[-REPORTS:]
+            if not reps:
+                comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no ESEF report"}; none += 1; continue
+            name = "europe/%s.json" % s_.replace(":", "-")
+            old = load(name) or {}
+            if old.get("v") != EUROPE_V: old = {}
+            got = set(c.get("reports") or []) if old else set()
+            for a in reps:
+                if a["fxo_id"] in got: continue
+                if time.time() - t0 > EUROPE_BUDGET_S: break
+                lines, cur, main = esef_lines(json.loads(eu_get(XBRL_API + a["json_url"])))
+                if not lines: got.add(a["fxo_id"]); continue
+                esef_merge(old, lines, cur, a.get("period_end") or "")
+                end = main or a.get("period_end")
+                if end:
+                    old.setdefault("docs", {})[end] = [a["fxo_id"], (a.get("date_added") or "")[:10], "ESEF",
+                                                       XBRL_API + a["viewer_url"] if a.get("viewer_url") else None]
+                got.add(a["fxo_id"])
+            if not old.get("f"):
+                comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no usable figures", "reports": sorted(got)}; none += 1; continue
+            old.update({"t": s_.split(":")[1], "sym": s_, "lei": c["lei"], "name": c.get("name", ""), "fetched_at": STAMP, "v": EUROPE_V,
+                        "src": "esef", "source": "ESEF annual reports, IFRS as filed (filings.xbrl.org), in %s" % old.get("cur")})
+            old["docs"] = {e: old["docs"][e] for e in sorted(old.get("docs") or {})}
+            save(name, old)                     # _rank (report period behind each figure) stays: later reports merge against it
+            complete = all(a["fxo_id"] in got for a in reps)
+            comp[s_] = {**c, "at": STAMP if complete else "", "v": EUROPE_V, "reports": sorted(got)}
+            done += 1
+        except urllib.error.HTTPError as e:
+            fail += 1
+            if e.code == 404: comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "not found"}
+            elif e.code == 429: warn("European reports: rate limited, stopping this round"); break
+        except Exception as e:
+            fail += 1; warn("European reports for one company failed: %s" % type(e).__name__)
+    hidden = {s_: comp.pop(s_) for s_ in list(comp) if s_ in priv_only}
+    for s_ in list(comp):
+        if s_ not in public: comp.pop(s_)                                    # left the funds: forget (file stays until then)
+    covered = sorted(s_ for s_, c in comp.items() if not c.get("none") and os.path.exists(path("europe/%s.json" % s_.replace(":", "-"))))
+    save("europe/index.json", {"fetched_at": STAMP, "source": "ESEF annual reports (filings.xbrl.org); LEIs from GLEIF",
+                               "covered": covered, "companies": comp})
+    psave("europe-private.json", {"fetched_at": STAMP, "companies": hidden})
+    log("European reports: %d refreshed, %d without reports, %d failed, %d due, %d covered" % (done, none, fail, len(order), len(covered)))
 
 
 # Sector members: holdings of the 11 Select Sector SPDR ETFs (one series each of the Select Sector SPDR Trust), the
@@ -737,10 +952,14 @@ def edgar():
     except Exception as e:
         warn("SEC ticker list failed: %s" % e); return
     ciks = CIKS
-    uni = sorted(t for t in edgar_universe() if t.replace(".", "-") in ciks or t in ciks)
+    public = edgar_universe()
+    priv_only = requests_()[0] - public                # prospects outside the public coverage: state kept private
+    uni = sorted(t for t in public | priv_only if t.replace(".", "-") in ciks or t in ciks)
     comp = idx.setdefault("companies", {})
+    comp.update((pload("edgar-private.json") or {}).get("companies") or {})
     # "ifrs": marked unread by an earlier version (us-gaap only), read again now that IFRS filers are covered
-    stale = lambda t: age_h(comp.get(t), "at") > 20 or (comp.get(t) or {}).get("v") != EDGAR_V or (comp.get(t) or {}).get("ifrs")
+    stale = lambda t: (age_h(comp.get(t), "at") > 20 or (comp.get(t) or {}).get("v") != EDGAR_V or (comp.get(t) or {}).get("ifrs")
+                       or not ((comp.get(t) or {}).get("none") or os.path.exists(path("edgar/%s.json" % t))))   # file lost: fetch again
     due = sorted((t for t in uni if stale(t)), key=lambda t: ((comp.get(t) or {}).get("v") == EDGAR_V, (comp.get(t) or {}).get("at", "")))
     budget, done, fail = 140, 0, 0     # about 140 companies a round keeps a round under ~3 minutes
     for t in due[:budget]:
@@ -765,8 +984,10 @@ def edgar():
         except Exception as e:
             fail += 1; warn("SEC company facts %s failed: %s" % (t, e))
     idx["fetched_at"] = STAMP
+    hidden = {t: comp.pop(t) for t in list(comp) if t in priv_only}
     idx["covered"] = sorted(t for t in comp if not comp[t].get("none") and os.path.exists(path("edgar/%s.json" % t)))
     save("edgar/index.json", idx)
+    psave("edgar-private.json", {"fetched_at": STAMP, "companies": hidden})
     log("SEC company facts: %d refreshed, %d failed, %d due, %d covered" % (done, fail, len(due), len(idx["covered"])))
 
 
@@ -816,7 +1037,8 @@ def filings():
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-    for feed in (crp, macro, members, sectors, world, edgar, filings):
+    os.makedirs(PRIV, exist_ok=True)
+    for feed in (crp, macro, members, sectors, world, europe, edgar, filings):
         try: feed()
         except Exception as e: warn("%s feed crashed: %s: %s" % (feed.__name__, type(e).__name__, e))
     save("feeds-status.json", {"fetched_at": STAMP, "sec_contact_set": bool(SEC_CONTACT),

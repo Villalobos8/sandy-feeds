@@ -2,6 +2,8 @@
 
     python .github/scripts/r2sync.py <folder> <prefix>          e.g.  r2sync.py out data   |   r2sync.py pos data-pos
     python .github/scripts/r2sync.py --pull <folder> <prefix>   restore: every file the manifest lists, into <folder>
+    python .github/scripts/r2sync.py --get <key> <file>         one object written by someone else (no manifest), e.g.
+                                                                 requests/cover.json from the site; absent: <file> removed
 
 Each file in <folder> becomes the object <prefix>/<relative path>. The bucket keeps <prefix>/manifest.json: the SHA-256 of
 every file it holds. A run hashes the local files and compares them with that manifest:
@@ -23,7 +25,8 @@ or empty manifest. Logs show the count only.
 Settings come from the environment (GitHub Actions secrets): R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
 R2_ENDPOINT (https://<account-id>.r2.cloudflarestorage.com), R2_BUCKET. When one is missing the run is skipped with a warning.
 Logs show only counts, the prefix and the bucket name: never keys, the endpoint, file names or contents.
-Exit code: 0 done or skipped, 1 something failed (the workflows turn that into a warning). --pull with secrets missing: 1.
+Exit code: 0 done or skipped, 1 something failed (the workflows turn that into a warning). --pull with secrets missing: 1;
+--pull of a prefix never published (no manifest): 3.
 Test: tests/r2sync_test.py (a fake bucket, no network, no boto3 needed).
 """
 import base64, concurrent.futures, datetime, hashlib, json, mimetypes, os, shutil, sys
@@ -242,6 +245,22 @@ def pull(client, bucket, prefix, root, workers=WORKERS):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def get_one(client, bucket, key, dest):
+    """One object, no manifest (written by the site, not by r2sync). → "got", "absent"; raises on other errors."""
+    try:
+        body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+    except Exception as e:
+        if err_code(e) in ("NoSuchKey", "404"):
+            if os.path.exists(dest): os.remove(dest)
+            return "absent"
+        raise
+    tmp = dest + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(body)
+    os.replace(tmp, dest)
+    return "got"
+
+
 def make_client():
     import boto3
     from botocore.config import Config
@@ -256,6 +275,22 @@ def make_client():
 
 
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--get":
+        key, dest = argv[2], argv[3]
+        if not safe_rel(key) or key.startswith(("data/", "data-pos/")):
+            log("r2sync --get: a plain key outside the published prefixes, e.g. requests/cover.json")
+            return 1
+        missing = [k for k in ENV if not os.environ.get(k)]
+        if missing:
+            log(f"::warning::r2sync --get: skipped, secrets not set: {', '.join(missing)}")
+            return 1
+        try:
+            r = get_one(make_client(), os.environ["R2_BUCKET"], key, dest)
+        except Exception as e:
+            log(f"::warning::r2sync --get: failed ({err_code(e)})")
+            return 1
+        log(f"R2 get: 1 object {r}")   # never the key or contents
+        return 0
     pulling = len(argv) > 1 and argv[1] == "--pull"
     if pulling:
         argv = argv[:1] + argv[2:]
@@ -277,6 +312,9 @@ def main(argv):
         except Exception as e:
             log(f"::warning::r2sync {prefix}: restore failed ({err_code(e)}), folder left as it was")
             return 1
+        if c["errors"] == {"no-manifest": 1}:
+            log(f"R2 {prefix}: nothing published yet (no manifest), folder left as it was")
+            return 3            # distinct from a failed restore: the caller may start this prefix empty
         if c["failed"]:
             errs = ", ".join(f"{k} x{n}" for k, n in sorted(c["errors"].items()))
             log(f"::warning::r2sync {prefix}: restore failed ({errs}), folder left as it was")

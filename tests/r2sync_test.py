@@ -176,6 +176,23 @@ def boom():
 R.make_client = boom
 r, out = quiet(R.main, ["r2sync.py", ROOT, "data"])
 check("client error: exit 1, code only", r == 1 and "InvalidAccessKeyId" in out and "secret-account" not in out, out)
+# 11b. --get: one object the site wrote (no manifest); absent -> file removed, exit 0; published prefixes refused
+fg = FakeBucket(); fg.objects["requests/cover.json"] = (b'{"symbols": [["XETR:SIE", "DE0007236101"]]}', "application/json")
+R.make_client = lambda: fg
+r, out = quiet(R.main, ["r2sync.py", "--pull", ROOT + "-never", "private"])
+check("--pull of a prefix never published: exit 3 (start empty), not 1", r == 3 and "::warning::" not in out, out)
+dest = ROOT + "-get.json"
+r, out = quiet(R.main, ["r2sync.py", "--get", "requests/cover.json", dest])
+check("--get: object written, log without key or contents", r == 0 and open(dest, "rb").read().startswith(b'{"symbols"')
+      and "cover" not in out and "SIE" not in out and "got" in out, out)
+del fg.objects["requests/cover.json"]
+r, out = quiet(R.main, ["r2sync.py", "--get", "requests/cover.json", dest])
+check("--get: absent object -> old copy removed, exit 0", r == 0 and not os.path.exists(dest) and "absent" in out, out)
+r, out = quiet(R.main, ["r2sync.py", "--get", "data/manifest.json", dest])
+check("--get: published prefixes and odd keys refused", r == 1 and quiet(R.main, ["r2sync.py", "--get", "../x", dest])[0] == 1, out)
+R.make_client = boom
+r, out = quiet(R.main, ["r2sync.py", "--get", "requests/cover.json", dest])
+check("--get: client error -> exit 1, code only", r == 1 and "InvalidAccessKeyId" in out and "secret-account" not in out, out)
 R.make_client = saved_mc
 for k in R.ENV:
     os.environ.pop(k, None)
