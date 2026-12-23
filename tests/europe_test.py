@@ -41,6 +41,12 @@ def report(year, rev, prev_rev, ni, cash, prev_cash, extra=()):
     fs += list(extra)
     return {"documentInfo": {"documentType": "https://xbrl.org/2021/xbrl-json"}, "facts": {"f%d" % i: x for i, x in enumerate(fs)}}
 
+def span(a, b, rev, cash):
+    """A report covering a to b (last day b; xBRL-JSON writes the midnight after): revenue over the span, cash at its end."""
+    nxt = (f.dt.date.fromisoformat(b) + f.dt.timedelta(days=1)).isoformat()
+    return {"facts": {"r": fact("ifrs-full:RevenueFromContractsWithCustomers", "%sT00:00:00/%sT00:00:00" % (a, nxt), rev),
+                      "c": fact("ifrs-full:CashAndCashEquivalents", "%sT00:00:00" % nxt, cash)}}
+
 # ---- converting one report
 lines, cur, main = f.esef_lines(report(2025, 300, 250, 40, 12, 9))
 check("ESEF: reporting currency from the facts", cur == "EUR", cur)
@@ -53,11 +59,19 @@ check("ESEF: net income from owners of the parent", lines["NetIncome"]["y"] == {
 # ---- fakes: world-state with ISINs, GLEIF, filings.xbrl.org
 os.makedirs(work, exist_ok=True)
 json.dump({"by_fund": {"IEUR": [["EURONEXT:ASML", "ASML Holding", "EQ", "NL0010273215"], ["XETR:SIE", "Siemens AG", "EQ", "DE0007236101"],
-                                ["TSX:BBD.B", "Bombardier", "EQ", "CA0977518616"]]}}, open(work + "/world-state.json", "w"))
-LEI = {"NL0010273215": "724500Y6DUVHQD6OXN27", "DE0007236101": "W38RGI023J3WT1HWRP32", "SE0000999999": "549300PRIVATE0000001"}
+                                ["TSX:BBD.B", "Bombardier", "EQ", "CA0977518616"],
+                                ["OMXCOP:QTR", "Quarterly filer", "EQ", "DK0000000001"], ["OMXCOP:JUN", "June year end", "EQ", "DK0000000002"]]}}, open(work + "/world-state.json", "w"))
+LEI = {"NL0010273215": "724500Y6DUVHQD6OXN27", "DE0007236101": "W38RGI023J3WT1HWRP32", "SE0000999999": "549300PRIVATE0000001",
+       "DK0000000001": "549300QUARTERLY00001", "DK0000000002": "549300JUNEYEAREND001"}
 REPS = {"724500Y6DUVHQD6OXN27": {2023: report(2023, 200, 180, 30, 7, 5), 2024: report(2024, 260, 210, 35, 9, 7),   # 2024 restates 2023
                                  2025: report(2025, 300, 260, 40, 12, 9), 2022: report(2022, 180, 150, 20, 5, 4)},
-        "549300PRIVATE0000001": {2025: report(2025, 50, 40, 5, 2, 1)}}
+        "549300PRIVATE0000001": {2025: report(2025, 50, 40, 5, 2, 1)},
+        # interim reports are listed like annual ones: a quarter and a half-year after the 2025 annual report
+        "549300QUARTERLY00001": {2025: report(2025, 80, 70, 8, 3, 2), "2026-03-31": span("2026-01-01", "2026-03-31", 21, 4),
+                                 "2026-06-30": span("2026-01-01", "2026-06-30", 43, 5)},
+        # fiscal year July-June, with a half-year report at 31 Dec (tried first, since most years end then)
+        "549300JUNEYEAREND001": {"2025-06-30": span("2024-07-01", "2025-06-30", 120, 6), "2025-12-31": span("2025-07-01", "2025-12-31", 65, 8),
+                                 "2024-06-30": span("2023-07-01", "2024-06-30", 100, 5)}}
 calls = []
 def fake_get(url):
     calls.append(url)
@@ -66,20 +80,25 @@ def fake_get(url):
         return json.dumps({"data": [{"id": LEI[isin], "attributes": {"entity": {"legalName": {"name": "Co " + isin}}}}] if isin in LEI else []}).encode()
     if "/api/entities/" in url:
         lei = url.split("/api/entities/")[1].split("/")[0]
-        data = [{"attributes": {"period_end": "%d-12-31" % y, "date_added": "%d-03-01" % (y + 1), "fxo_id": "%s-%d" % (lei, y),
-                                "json_url": "/%s/%d.json" % (lei, y), "viewer_url": "/%s/%d/viewer.html" % (lei, y)}} for y in REPS.get(lei, {})]
+        pe = lambda y: y if isinstance(y, str) else "%d-12-31" % y
+        data = [{"attributes": {"period_end": pe(y), "date_added": "%s-03-01" % pe(y)[:4], "fxo_id": "%s-%s" % (lei, y),
+                                "json_url": "/%s/%s.json" % (lei, y), "viewer_url": "/%s/%s/viewer.html" % (lei, y)}} for y in REPS.get(lei, {})]
         return json.dumps({"data": data}).encode()
     for lei, ys in REPS.items():
         for y, r in ys.items():
-            if url.endswith("/%s/%d.json" % (lei, y)): return json.dumps(r).encode()
+            if url.endswith("/%s/%s.json" % (lei, y)): return json.dumps(r).encode()
     raise AssertionError("unexpected URL " + url)
 f.eu_get = fake_get
 json.dump({"symbols": [["OMXSTO:PRIV_B", "SE0000999999"], ["NASDAQ:ZZZZ", ""], ["LSE:SHEL", "GB00BP6MXD84"], ["bad", "x"]]}, open("cover.json", "w"))
 
 f.europe()
+first = list(calls)
+check("europe: at most PROBES downloads per company per visit", json.load(open(work + "/europe/index.json"))["companies"]["EURONEXT:ASML"]["at"] == ""
+      and len(json.load(open(work + "/europe/index.json"))["companies"]["EURONEXT:ASML"]["reports"]) == 2)
+f.europe()                                                                  # second visit: the oldest of the 3
 idx = json.load(open(work + "/europe/index.json"))
 asml = json.load(open(work + "/europe/EURONEXT-ASML.json"))
-check("europe: public stock covered", idx["covered"] == ["EURONEXT:ASML"], idx["covered"])
+check("europe: public stocks covered", idx["covered"] == ["EURONEXT:ASML", "OMXCOP:JUN", "OMXCOP:QTR"], idx["covered"])
 check("europe: Germany has no ESEF report: marked, not covered", idx["companies"]["XETR:SIE"].get("none") == "no ESEF report", idx["companies"].get("XETR:SIE"))
 check("europe: non-European exchanges skipped", "TSX:BBD.B" not in idx["companies"])
 check("europe: latest 3 reports only", sorted(json.load(open(work + "/europe/index.json"))["companies"]["EURONEXT:ASML"]["reports"]) ==
@@ -91,13 +110,25 @@ check("europe: history merged across reports, later report wins (2023 restated 2
 check("europe: each fiscal year links its own report", sorted(asml["docs"]) == ["2023-12-31", "2024-12-31", "2025-12-31"]
       and asml["docs"]["2025-12-31"][3].endswith("/2025/viewer.html"), asml["docs"])
 
+# interim reports
+qtr, jun = json.load(open(work + "/europe/OMXCOP-QTR.json")), json.load(open(work + "/europe/OMXCOP-JUN.json"))
+check("interim: a quarterly filer's interim reports never downloaded", not [u for u in calls if "QUARTERLY00001/2026" in u])
+check("interim: only the annual report's figures", sorted(qtr["docs"]) == ["2025-12-31"] and qtr["f"]["Cash"]["i"] == [["2024-12-31", 2], ["2025-12-31", 3]],
+      (qtr["docs"], qtr["f"].get("Cash")))
+cj = idx["companies"]["OMXCOP:JUN"]
+check("interim: June year end found after the 31 Dec half-year", cj["fye"] == "06-30" and cj["interim"] == ["549300JUNEYEAREND001-2025-12-31"], cj)
+check("interim: June years merged, no half-year figures", sorted(jun["docs"]) == ["2024-06-30", "2025-06-30"]
+      and jun["f"]["Revenue"]["y"] == [["2024-06-30", 100], ["2025-06-30", 120]] and jun["f"]["Cash"]["i"] == [["2024-06-30", 5], ["2025-06-30", 6]],
+      (jun["docs"], jun["f"]))
+check("interim: the half-year not downloaded again", sum("JUNEYEAREND001/2025-12-31" in u for u in calls) == 1)
+
 # requested-only (prospect) stock: covered, but in no public list
 priv_state = json.load(open(priv + "/europe-private.json"))
 check("requests: prospect's file written", os.path.exists(work + "/europe/OMXSTO-PRIV_B.json"))
 check("requests: prospect kept out of the public index", "OMXSTO:PRIV_B" not in idx["companies"] and "OMXSTO:PRIV_B" not in idx["covered"])
 check("requests: prospect's state in the private folder", "OMXSTO:PRIV_B" in priv_state["companies"])
 check("requests: refused exchanges and bad rows ignored", f.REQ[1] == {"OMXSTO:PRIV_B": "SE0000999999"} and f.REQ[0] == {"ZZZZ"}, f.REQ)
-check("requests: prospects first", calls[0].endswith("SE0000999999"), calls[:2])
+check("requests: prospects first", first[0].endswith("SE0000999999"), first[:2])
 
 # next round: nothing due (weekly), nothing fetched
 n = len(calls); f.europe()
@@ -111,7 +142,7 @@ check("europe: round budget respected", len(calls) == n and json.load(open(work 
 f.EUROPE_BUDGET_S = 999
 
 # a new report later: only it is downloaded, figures added
-f.europe()
+f.europe(); f.europe()
 REPS["724500Y6DUVHQD6OXN27"][2026] = report(2026, 340, 300, 45, 14, 12)
 c = json.load(open(work + "/europe/index.json")); c["companies"]["EURONEXT:ASML"]["at"] = "2000-01-01T00:00:00Z"
 json.dump(c, open(work + "/europe/index.json", "w"))
