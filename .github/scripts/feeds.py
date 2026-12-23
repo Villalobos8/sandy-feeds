@@ -480,7 +480,7 @@ EUROPE_BUDGET_S = float(os.environ.get("EUROPE_BUDGET_S", "90"))   # per round; 
 EUROPE_GAP_S = float(os.environ.get("EUROPE_GAP_S", "2"))            # between requests (filings.xbrl.org Crawl-delay 2)
 REPORTS = 3
 PROBES = 2            # downloads per company per visit: every company gets its latest year before older years
-EUROPE_V = 2          # file version: a change re-reads every company
+EUROPE_V = 3          # file version: a change re-reads every company (3: RetainedEarnings)
 _last_req = [0.0]
 
 
@@ -751,6 +751,7 @@ LINES = [
     ("OpLeaseLiab", "i", ["OperatingLeaseLiability"]),
     ("Liabilities", "i", ["Liabilities"]),
     ("Equity", "i", ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),
+    ("RetainedEarnings", "i", ["RetainedEarningsAccumulatedDeficit"]),            # Altman Z (prospects triage)
     ("MinorityInterest", "i", ["MinorityInterest"]),
 ]
 # The same lines for foreign filers that report under IFRS (20-F / 40-F, ifrs-full taxonomy, e.g. BP, TECK). Tag names
@@ -795,6 +796,7 @@ IFRS_LINES = [
     ("OpLeaseLiab", "i", ["LeaseLiabilities"]),                  # IFRS 16: every lease, shown separately like US operating leases
     ("Liabilities", "i", ["Liabilities"]),
     ("Equity", "i", ["EquityAttributableToOwnersOfParent", "Equity"]),
+    ("RetainedEarnings", "i", ["RetainedEarnings"]),
     ("MinorityInterest", "i", ["NoncontrollingInterests"]),
 ]
 SPLIT_TAGS = {"us-gaap": ("EarningsPerShareDiluted", "EarningsPerShareBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"),
