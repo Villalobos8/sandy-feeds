@@ -470,6 +470,7 @@ def world():
 # the site's financial functions read both. Each report holds its year and the year before; the latest REPORTS reports are
 # kept, the newer report winning for a period both show (restatements). Not collected there: Germany, Ireland;
 # Switzerland is outside the scheme. Those are marked and looked at again after a month.
+# Interim reports are listed too: only reports where a full year ends on the period end are kept (fye = that month-day).
 #   europe/<EXCH>-<TICKER>.json   {t, sym, lei, name, src: "esef", cur, docs{end: [id, added, "ESEF", viewer]}, f{LINE: {u, y, i}}}
 #   europe/index.json             public stocks only: covered[], companies{sym: {lei, at, reports[], none}}
 EU_EXCH = {"XETR", "EURONEXT", "MIL", "BME", "SIX", "OMXSTO", "OMXCOP", "OMXHEX", "OSL", "VIE", "GPW"}
@@ -478,7 +479,8 @@ EU_UA = "sandy-feeds/1.0 (personal research; github.com/%s)" % REPO
 EUROPE_BUDGET_S = float(os.environ.get("EUROPE_BUDGET_S", "90"))   # per round; the rest waits for the next round
 EUROPE_GAP_S = float(os.environ.get("EUROPE_GAP_S", "2"))            # between requests (filings.xbrl.org Crawl-delay 2)
 REPORTS = 3
-EUROPE_V = 1          # file version: a change re-reads every company
+PROBES = 2            # downloads per company per visit: every company gets its latest year before older years
+EUROPE_V = 2          # file version: a change re-reads every company
 _last_req = [0.0]
 
 
@@ -573,7 +575,7 @@ def europe():
     for s_ in order:
         if time.time() - t0 > EUROPE_BUDGET_S: break
         c = dict(comp.get(s_) or {})
-        if c.get("v") != EUROPE_V: c = {k: c[k] for k in ("lei", "name") if k in c}
+        if c.get("v") != EUROPE_V: c = {k: c[k] for k in ("lei", "name", "fye", "interim") if k in c}
         try:
             if not c.get("lei"):
                 g = json.loads(eu_get(GLEIF_API + "/lei-records?filter%5Bisin%5D=" + want[s_]))
@@ -587,17 +589,31 @@ def europe():
             reps.sort(key=lambda a: (a.get("period_end") or "", a.get("date_added") or ""))
             latest = {}
             for a in reps: latest[a.get("period_end")] = a                     # one report a period: the newest added
-            reps = sorted(latest.values(), key=lambda a: a.get("period_end") or "")[-REPORTS:]
-            if not reps:
+            if not latest:
                 comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no ESEF report"}; none += 1; continue
+            # Interim reports (quarters, half-years) are filed too and nothing in the list tells them apart: a report is
+            # annual when a full year ends on its period end. Once one is found its month and day (fye) pick the rest.
+            interim = set(c.get("interim") or [])
+            cands = sorted((a for a in latest.values() if a["fxo_id"] not in interim), key=lambda a: a.get("period_end") or "", reverse=True)
+            if c.get("fye"):
+                reps = [a for a in cands if (a.get("period_end") or "")[5:] == c["fye"]][:REPORTS]
+            else:
+                reps = sorted(cands, key=lambda a: (a.get("period_end") or "")[5:] != "12-31")    # most fiscal years end 31 Dec
+            if not reps:
+                comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no annual ESEF report"}; none += 1; continue
             name = "europe/%s.json" % s_.replace(":", "-")
             old = load(name) or {}
             if old.get("v") != EUROPE_V: old = {}
             got = set(c.get("reports") or []) if old else set()
+            tries = 0
             for a in reps:
-                if a["fxo_id"] in got: continue
-                if time.time() - t0 > EUROPE_BUDGET_S: break
+                if a["fxo_id"] in got or (c.get("fye") and (a.get("period_end") or "")[5:] != c["fye"]): continue
+                if tries >= PROBES or time.time() - t0 > EUROPE_BUDGET_S: break
+                tries += 1
                 lines, cur, main = esef_lines(json.loads(eu_get(XBRL_API + a["json_url"])))
+                if main != a.get("period_end"):
+                    interim.add(a["fxo_id"]); continue                        # no full year ends there: an interim report
+                c["fye"] = c.get("fye") or a["period_end"][5:]
                 if not lines: got.add(a["fxo_id"]); continue
                 esef_merge(old, lines, cur, a.get("period_end") or "")
                 end = main or a.get("period_end")
@@ -605,13 +621,18 @@ def europe():
                     old.setdefault("docs", {})[end] = [a["fxo_id"], (a.get("date_added") or "")[:10], "ESEF",
                                                        XBRL_API + a["viewer_url"] if a.get("viewer_url") else None]
                 got.add(a["fxo_id"])
+            c["interim"] = sorted(i for i in interim if i in {a["fxo_id"] for a in latest.values()})
             if not old.get("f"):
+                if not c.get("fye") and all(a["fxo_id"] in interim for a in reps):
+                    comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no annual ESEF report"}; none += 1; continue
+                if not got:
+                    comp[s_] = {**c, "at": "", "v": EUROPE_V}; continue                # still looking: the next visit goes on
                 comp[s_] = {**c, "at": STAMP, "v": EUROPE_V, "none": "no usable figures", "reports": sorted(got)}; none += 1; continue
             old.update({"t": s_.split(":")[1], "sym": s_, "lei": c["lei"], "name": c.get("name", ""), "fetched_at": STAMP, "v": EUROPE_V,
                         "src": "esef", "source": "ESEF annual reports, IFRS as filed (filings.xbrl.org), in %s" % old.get("cur")})
             old["docs"] = {e: old["docs"][e] for e in sorted(old.get("docs") or {})}
             save(name, old)                     # _rank (report period behind each figure) stays: later reports merge against it
-            complete = all(a["fxo_id"] in got for a in reps)
+            complete = all(a["fxo_id"] in got for a in [r for r in reps if (r.get("period_end") or "")[5:] == c["fye"]][:REPORTS])
             comp[s_] = {**c, "at": STAMP if complete else "", "v": EUROPE_V, "reports": sorted(got)}
             done += 1
         except urllib.error.HTTPError as e:
