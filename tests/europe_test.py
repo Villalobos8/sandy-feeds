@@ -32,6 +32,7 @@ def report(year, rev, prev_rev, ni, cash, prev_cash, extra=()):
           fact("ifrs-full:ProfitLossAttributableToOwnersOfParent", y, ni),
           fact("ifrs-full:CashAndCashEquivalents", "%d-01-01T00:00:00" % (year + 1), cash),
           fact("ifrs-full:CashAndCashEquivalents", "%d-01-01T00:00:00" % year, prev_cash),
+          fact("ifrs-full:RetainedEarnings", "%d-01-01T00:00:00" % (year + 1), 3 * cash),
           fact("ifrs-full:BasicEarningsLossPerShare", y, 2.5, unit="iso4217:EUR/xbrli:shares"),
           # left out: a segment (extra dimension), a company's own tag, a half-year, another currency
           fact("ifrs-full:RevenueFromContractsWithCustomers", y, 1, **{"ifrs-full:SegmentsAxis": "x:Chips"}),
@@ -54,6 +55,7 @@ check("ESEF: main period = the fiscal year's last day", main == "2025-12-31", ma
 check("ESEF: revenue both years, segment / own tag / half-year left out", lines["Revenue"]["y"] == {"2025-12-31": 300, "2024-12-31": 250}, lines.get("Revenue"))
 check("ESEF: balance sheet at the year-end day (midnight after)", lines["Cash"]["i"] == {"2025-12-31": 12, "2024-12-31": 9}, lines.get("Cash"))
 check("ESEF: per-share unit kept", lines["EPSBasic"]["u"] == "EUR/shares" and lines["EPSBasic"]["y"] == {"2025-12-31": 2.5}, lines.get("EPSBasic"))
+check("ESEF: retained earnings at the year end (Altman Z)", lines["RetainedEarnings"]["i"] == {"2025-12-31": 36}, lines.get("RetainedEarnings"))
 check("ESEF: net income from owners of the parent", lines["NetIncome"]["y"] == {"2025-12-31": 40})
 
 # ---- fakes: world-state with ISINs, GLEIF, filings.xbrl.org
