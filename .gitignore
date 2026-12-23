@@ -9,3 +9,7 @@ tests/.out/
 *.key
 *.pem
 *.p12
+# data job working files (the private state and the site's coverage requests are never committed)
+out/
+priv/
+cover.json

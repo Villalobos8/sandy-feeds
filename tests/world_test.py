@@ -121,5 +121,26 @@ finally:
     os.remove("terminal.html"); os.remove("industries.js")
 check("universe: index members from S&P 400/600 and Russell", {"MIDC", "OTHM", "SMLC", "TINY", "TWO", "AAPL"} <= u)
 check("universe: screen stocks from terminal.html and industries.js", {"NVDA", "BRK.B"} <= u and "SIE" not in u)
+
+# ---- world-state keeps each stock's ISIN (for the European annual reports; world.json stays 3 columns)
+st = json.load(open(work + "/world-state.json"))
+check("world: ISIN kept per stock in the state file", any(r[0] == "XETR:SIE" and r[3] == "DE0007236101" for rows in st["by_fund"].values() for r in rows))
+
+# ---- SEC: a requested (prospect) US stock is covered, but kept out of the public index
+f.PRIV = work + "-priv"; shutil.rmtree(f.PRIV, ignore_errors=True); os.makedirs(f.PRIV)
+f.CIKS = {"AAPL": [320193, "Apple Inc"], "ZZZZ": [999, "Prospect Co"]}
+f.edgar_universe = lambda: {"AAPL"}
+f.submissions = lambda cik: ([], [])
+FACTS = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [{"start": "2025-01-01", "end": "2025-12-31", "val": 10, "form": "10-K",
+                                                                 "filed": "2026-02-01", "accn": "0001-26-1"}]}}}}}
+f.sec_get = lambda url, timeout=60: json.dumps(FACTS).encode() if "companyfacts" in url else fake_sec(url)
+open("cover.json", "w").write(json.dumps({"symbols": [["NASDAQ:ZZZZ", ""], ["NASDAQ:AAPL", ""]]})); f.REQ = None
+try: f.edgar()
+finally: os.remove("cover.json")
+idx = json.load(open(work + "/edgar/index.json"))
+check("SEC: requested stock's file written", os.path.exists(work + "/edgar/ZZZZ.json"))
+check("SEC: requested-only stock not in the public index", idx["covered"] == ["AAPL"] and "ZZZZ" not in idx["companies"])
+check("SEC: its state kept in the private folder", "ZZZZ" in json.load(open(f.PRIV + "/edgar-private.json"))["companies"])
+check("SEC: a requested stock already public stays public", "AAPL" in idx["companies"])
 print("%s: %d failed" % ("FAIL" if fails else "all passed", fails))
 sys.exit(1 if fails else 0)
