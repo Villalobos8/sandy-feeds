@@ -1084,10 +1084,182 @@ def filings():
     log("Filings stream: %d new, %d kept" % (len(new), len(rows)))
 
 
+# ------------------------------------------------------------------------------------------- insider trades (prospects)
+# Form 4 filings (SEC: officers, directors and 10% owners report each trade in the company's shares within two business
+# days) of the US prospects the site asked to cover (requests_()). Open-market buys (code P) and sales (code S) only:
+# grants, option exercises, tax withholding and gifts say little about what insiders think the stock is worth.
+#   Each insider is classified as in Cohen, Malloy & Pomorski (2012), "Decoding inside information", Journal of
+#   Finance 67(3), 1009-1043: an insider who traded in each of the three calendar years before is "routine" if one
+#   calendar month holds a trade in all three of them, otherwise "opportunistic"; with fewer years of history,
+#   "unclassified". Opportunistic trades carried the information; routine ones did not. Purchases are the more
+#   informative side (Lakonishok & Lee 2001, Review of Financial Studies 14(1), 79-111).
+#   Since April 2023 Form 4 has a box for trades under a Rule 10b5-1 plan (set up in advance): marked "planned".
+# Written to the PRIVATE folder (insider/<T>.json): a file only for the prospects would show who the fund looks at.
+# Every Form 4 is read once and kept in that file (filings never change; an amendment is a filing of its own).
+INSIDER_YEARS = 4          # history kept: 3 years before the last one, for the routine test
+INSIDER_BUDGET = 120       # Form 4 downloads a round, all prospects together (SEC fair access; about 30 s)
+INSIDER_V = 1
+
+
+def _x(el, p):
+    """Text of p (an XPath under el), Form 4 values sit in <value> children; None when missing."""
+    n = el.find(p + "/value") if el is not None else None
+    if n is None and el is not None: n = el.find(p)
+    t = (n.text or "").strip() if n is not None else ""
+    return t or None
+
+
+def _flag(v): return str(v or "").strip().lower() in ("1", "true", "y", "yes")
+
+
+def form4(xml):
+    """One Form 4 XML (ownershipDocument) → {o: owner CIK, n: name, r: role, p: 10b5-1 box, x: [[date, code, shares, price, after, D|I]]}.
+    Only the first reporting owner (joint filings repeat the same trades)."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml)
+    if root.tag != "ownershipDocument": raise ValueError("not a Form 4 XML")
+    own = root.find("reportingOwner")
+    rel = own.find("reportingOwnerRelationship") if own is not None else None
+    roles = []
+    if rel is not None:
+        if _flag(_x(rel, "isOfficer")): roles.append((_x(rel, "officerTitle") or "Officer")[:60])
+        if _flag(_x(rel, "isDirector")): roles.append("Director")
+        if _flag(_x(rel, "isTenPercentOwner")): roles.append("10% owner")
+        if _flag(_x(rel, "isOther")) and not roles: roles.append((_x(rel, "otherText") or "Other")[:60])
+    num = lambda v: float(v) if v not in (None, "") and re.fullmatch(r"-?\d+(\.\d+)?", v) else None
+    rows = []
+    for tr in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
+        code = _x(tr, "transactionCoding/transactionCode")
+        if code not in ("P", "S"): continue
+        rows.append([(_x(tr, "transactionDate") or "")[:10], code, num(_x(tr, "transactionAmounts/transactionShares")),
+                     num(_x(tr, "transactionAmounts/transactionPricePerShare")), num(_x(tr, "postTransactionAmounts/sharesOwnedFollowingTransaction")),
+                     _x(tr, "ownershipNature/directOrIndirectOwnership") or "D"])
+    return {"o": _x(own, "reportingOwnerId/rptOwnerCik") if own is not None else None,
+            "n": (_x(own, "reportingOwnerId/rptOwnerName") or "")[:80] if own is not None else "",
+            "r": ", ".join(roles), "p": _flag(_x(root, "aff10b5One")), "x": rows}
+
+
+def form4_list(cik, since):
+    """[[accession, form, filed, primary doc]] of the company's Form 4 and 4/A since a date, newest first (the submissions
+    file's recent block, then its older pages while they reach back that far)."""
+    j = json.loads(sec_get("https://data.sec.gov/submissions/CIK%010d.json" % cik))
+    out = []
+    def take(r):
+        n = len(r.get("form") or [])
+        col = lambda k: r.get(k) or [""] * n
+        for a, f, d, doc in zip(col("accessionNumber"), col("form"), col("filingDate"), col("primaryDocument")):
+            if f in ("4", "4/A") and d >= since and doc: out.append([a, f, d, doc.split("/")[-1]])
+    take((j.get("filings") or {}).get("recent") or {})
+    for page in (j.get("filings") or {}).get("files") or []:
+        if (page.get("filingTo") or "") < since: continue
+        take(json.loads(sec_get("https://data.sec.gov/submissions/" + page["name"])))
+    return sorted(out, key=lambda r: r[2], reverse=True)
+
+
+def insider_classify(trades, year):
+    """{owner: "routine"|"opportunistic"|"unclassified"} for trades in `year`, from each owner's trades in the 3 years before."""
+    by = {}
+    for t in trades:
+        if t["d"][:4].isdigit(): by.setdefault(t["o"], set()).add((int(t["d"][:4]), int(t["d"][5:7])))
+    out = {}
+    for o, ym in by.items():
+        prev = [year - 3, year - 2, year - 1]
+        if not all(any(y == p for y, _ in ym) for p in prev): out[o] = "unclassified"; continue
+        months = [{m for y, m in ym if y == p} for p in prev]
+        out[o] = "routine" if set.intersection(*months) else "opportunistic"
+    return out
+
+
+def insider_summary(trades, today):
+    """Last 12 months: buys and sales (count, insiders, value), each split opportunistic / routine / unclassified / planned."""
+    cut = (today - dt.timedelta(days=365)).isoformat()
+    cls = {}
+    for y in {int(t["d"][:4]) for t in trades if t["d"] >= cut}: cls[y] = insider_classify(trades, y)
+    s = {}
+    for t in trades:
+        if t["d"] < cut: continue
+        k = "buy" if t["c"] == "P" else "sell"
+        kind = "planned" if t["p"] else cls[int(t["d"][:4])].get(t["o"], "unclassified")
+        t["k"] = kind
+        b = s.setdefault(k, {"n": 0, "who": set(), "value": 0.0, "by": {}})
+        b["n"] += 1; b["who"].add(t["o"]); b["value"] += (t["sh"] or 0) * (t["px"] or 0)
+        b["by"][kind] = b["by"].get(kind, 0) + 1
+    for b in s.values(): b["who"] = len(b["who"]); b["value"] = round(b["value"])
+    return s
+
+
+def insider():
+    if not SEC_CONTACT: return
+    us = sorted(requests_()[0])
+    if not us: return
+    global CIKS
+    if not CIKS:
+        try:
+            tk = json.loads(sec_get("https://www.sec.gov/files/company_tickers.json"))
+            CIKS = {v["ticker"].upper(): [v["cik_str"], v["title"]] for v in tk.values()}
+        except Exception as e: warn("SEC ticker list failed: %s" % e); return
+    since = (NOW - dt.timedelta(days=366 * INSIDER_YEARS)).strftime("%Y-%m-%d")
+    budget, read, fail, files = INSIDER_BUDGET, 0, 0, 0
+    for t in us:
+        v = CIKS.get(t.replace(".", "-")) or CIKS.get(t)
+        if not v: continue
+        cik = int(v[0])
+        name = "insider/%s.json" % t
+        old = pload(name) or {}
+        if old.get("v") != INSIDER_V: old = {}
+        seen = old.get("forms") or {}   # accession → parsed Form 4 (or {"bad": 1})
+        lst = old.get("list")
+        before_n = (len(seen), old.get("listed_at"))
+        if lst is None or age_h(old, "listed_at") > 20:
+            try:
+                lst = []
+                for c in [cik] + ([CIK_BEFORE[cik]] if cik in CIK_BEFORE else []):
+                    lst += [[a, f, d, doc, c] for a, f, d, doc in form4_list(c, since)]
+                old["listed_at"] = STAMP
+            except Exception as e:
+                fail += 1; warn("SEC insider list %s failed: %s" % (t, type(e).__name__)); lst = old.get("list") or []
+        lst = [r for r in lst if r[2] >= since]
+        for a, f, d, doc, c in lst:
+            if a in seen or budget <= 0: continue
+            budget -= 1
+            try:
+                x = sec_get("https://www.sec.gov/Archives/edgar/data/%d/%s/%s" % (c, a.replace("-", ""), doc)).decode("utf8", "replace")
+                seen[a] = form4(x); read += 1
+            except urllib.error.HTTPError as e:
+                fail += 1
+                if e.code == 404: seen[a] = {"bad": 1}
+            except Exception: fail += 1; seen[a] = {"bad": 1}   # not a Form 4 XML (paper filing, odd format)
+        keep = {r[0] for r in lst}
+        seen = {a: v for a, v in seen.items() if a in keep}
+        trades = []
+        for a, f, d, doc, c in lst:
+            p = seen.get(a)
+            if not p or p.get("bad"): continue
+            for dd, code, sh, px, after, di in p["x"]:
+                trades.append({"a": a, "f": f, "o": p.get("o") or p.get("n"), "n": p.get("n"), "r": p.get("r"), "p": p.get("p"),
+                               "d": dd or d, "c": code, "sh": sh, "px": px, "after": after, "di": di})
+        # an amendment repeating a trade of the original filing counts once
+        uniq = {}
+        for tr in sorted(trades, key=lambda tr: tr["f"] != "4/A"):
+            uniq.setdefault((tr["o"], tr["d"], tr["c"], tr["sh"], tr["px"]), tr)
+        trades = sorted(uniq.values(), key=lambda tr: tr["d"], reverse=True)
+        summ = insider_summary(trades, NOW.date())
+        pending = sum(1 for r in lst if r[0] not in seen)
+        if (len(seen), old.get("listed_at")) == before_n and old.get("summary") == summ and old.get("pending") == pending:
+            continue   # nothing new: the file stays as it is (not uploaded again)
+        psave(name, {"t": t, "cik": cik, "v": INSIDER_V, "fetched_at": STAMP, "listed_at": old.get("listed_at"), "since": since,
+                     "source": "SEC EDGAR Form 4 (open-market purchases P and sales S)", "pending": pending,
+                     "summary": summ, "trades": [[tr["d"], tr["c"], tr["n"], tr["r"], tr["sh"], tr["px"], tr["after"], tr["di"], tr.get("k"), tr["a"], tr["p"]]
+                                                for tr in trades][:2000],
+                     "list": lst, "forms": seen})
+        files += 1
+    log("Insider trades: %d files updated, %d Form 4 read, %d failed" % (files, read, fail))
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(PRIV, exist_ok=True)
-    for feed in (crp, macro, members, sectors, world, europe, edgar, filings):
+    for feed in (crp, macro, members, sectors, world, europe, edgar, insider, filings):
         try: feed()
         except Exception as e: warn("%s feed crashed: %s: %s" % (feed.__name__, type(e).__name__, e))
     save("feeds-status.json", {"fetched_at": STAMP, "sec_contact_set": bool(SEC_CONTACT),
