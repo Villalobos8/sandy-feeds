@@ -142,5 +142,39 @@ check("SEC: requested stock's file written", os.path.exists(work + "/edgar/ZZZZ.
 check("SEC: requested-only stock not in the public index", idx["covered"] == ["AAPL"] and "ZZZZ" not in idx["companies"])
 check("SEC: its state kept in the private folder", "ZZZZ" in json.load(open(f.PRIV + "/edgar-private.json"))["companies"])
 check("SEC: a requested stock already public stays public", "AAPL" in idx["companies"])
+
+# ---- SEC: a company that moved to a new filer (holding company) keeps the history of its earlier CIK
+def fq(end, start, val, form, filed, accn):
+    return {"start": start, "end": end, "val": val, "form": form, "filed": filed, "accn": accn}
+NEW = {"entityName": "New Holdings", "facts": {"us-gaap": {"Revenues": {"units": {"USD": [
+    fq("2026-09-30", "2026-07-01", 113, "10-Q", "2026-11-02", "0002-26-20")]}}}}}
+OLD = {"entityName": "Old Corp", "facts": {"us-gaap": {"Revenues": {"units": {"USD": [
+    fq("2025-12-31", "2025-01-01", 400, "10-K", "2026-02-20", "0001-26-5"), fq("2024-12-31", "2024-01-01", 380, "10-K", "2025-02-20", "0001-25-5"),
+    fq("2026-09-30", "2026-07-01", 999, "10-Q", "2026-10-01", "0001-26-9")]}},       # same quarter, filed earlier: the new filer's wins
+    "Assets": {"units": {"USD": [{"end": "2025-12-31", "val": 450, "form": "10-K", "filed": "2026-02-20", "accn": "0001-26-5"}]}}}}}
+f.CIKS = {"NEWH": [2115436, "New Holdings"]}
+f.edgar_universe = lambda: {"NEWH"}
+subs = {2115436: ([["2026-10-30", "dmh"]], [["0002-26-20", "10-Q", "2026-11-02T08:00", "", "q.htm"]]), 34088: ([["2026-01-30", "bmo"], ["2026-10-30", "dmh"]], [])}
+f.submissions = lambda cik: subs[cik]
+f.sec_get = lambda url, timeout=60: json.dumps(NEW if "0002115436" in url else OLD).encode()
+f.edgar()
+x = json.load(open(work + "/edgar/NEWH.json"))
+check("SEC predecessor: fiscal years from the earlier filer", x["f"]["Revenue"]["y"] == [["2024-12-31", 380], ["2025-12-31", 400]])
+check("SEC predecessor: the new filer wins a period both reported", x["f"]["Revenue"]["q"] == [["2026-09-30", 113]])
+check("SEC predecessor: balance sheet and filings kept", x["f"]["Assets"]["i"] == [["2025-12-31", 450]] and x["docs"]["2025-12-31"][0] == "0001-26-5" and x["fl"][0][0] == "0002-26-20")
+check("SEC predecessor: earnings dates of both filers, no repeats", x["er"] == [["2026-10-30", "dmh"], ["2026-01-30", "bmo"]])
+check("SEC predecessor: name of the current filer", x["name"] == "New Holdings")
+
+# ---- SEC tags filed by companies without gross interest expense or cost of goods (MasTec, Baker Hughes)
+fy = lambda v, tag: {tag: {"units": {"USD": [fq("2025-12-31", "2025-01-01", v, "10-K", "2026-02-20", "0003-26-1")]}}}
+g = {}
+for v, tag in ((-40, "InterestIncomeExpenseNet"), (25, "InterestExpenseOperating"), (700, "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization"),
+               (900, "CostOfGoodsAndServicesSold")): g.update(fy(v, tag))
+lines = f.trim_facts({"facts": {"us-gaap": g}})[0]
+check("SEC tags: InterestExpenseOperating read as interest expense", lines["InterestExpense"]["y"] == [["2025-12-31", 25]])
+check("SEC tags: net interest (income positive)", lines["NetInterest"]["y"] == [["2025-12-31", -40]])
+check("SEC tags: cost of goods sold preferred to cost excluding D&A", lines["CostOfRevenue"]["y"] == [["2025-12-31", 900]])
+g.pop("CostOfGoodsAndServicesSold")
+check("SEC tags: cost excluding D&A when it is all a company files", f.trim_facts({"facts": {"us-gaap": g}})[0]["CostOfRevenue"]["y"] == [["2025-12-31", 700]])
 print("%s: %d failed" % ("FAIL" if fails else "all passed", fails))
 sys.exit(1 if fails else 0)

@@ -709,12 +709,16 @@ def sectors():
 LINES = [
     ("Revenue", "d", ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax",
                       "SalesRevenueNet", "SalesRevenueGoodsNet", "RevenuesNetOfInterestExpense"]),
-    ("CostOfRevenue", "d", ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfServices"]),
+    ("CostOfRevenue", "d", ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfServices",
+                            "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization"]),   # last: excludes D&A (MasTec, Dycom)
     ("GrossProfit", "d", ["GrossProfit"]),
     ("RnD", "d", ["ResearchAndDevelopmentExpense", "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"]),
     ("SGA", "d", ["SellingGeneralAndAdministrativeExpense"]),
     ("OperatingIncome", "d", ["OperatingIncomeLoss"]),
-    ("InterestExpense", "d", ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt", "InterestAndDebtExpense"]),
+    ("InterestExpense", "d", ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt", "InterestAndDebtExpense",
+                              "InterestExpenseOperating"]),   # 2024 taxonomy split interest expense into operating / nonoperating
+    # net interest, income positive: many companies file only this (Baker Hughes, Emerson, Nike); EBIT = pretax − net interest
+    ("NetInterest", "d", ["InterestIncomeExpenseNet", "InterestIncomeExpenseNonoperatingNet"]),
     ("PretaxIncome", "d", ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
                            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
                            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic"]),
@@ -958,9 +962,26 @@ def submissions(cik):
     return er[:12], fl
 
 
-EDGAR_V = 4   # file format version: a change re-fetches every company (2: split-adjusted per-share lines, fiscal years only, er;
-              # 3: DebtSecuritiesCurrent counted as short-term investments; 4: fl, recent filings)
+EDGAR_V = 5   # file format version: a change re-fetches every company (2: split-adjusted per-share lines, fiscal years only, er;
+              # 3: DebtSecuritiesCurrent counted as short-term investments; 4: fl, recent filings;
+              # 5: InterestExpenseOperating, NetInterest, cost of revenue excluding D&A, earlier filers merged)
 CIKS = None   # SEC ticker → CIK list, fetched once per run (not published)
+# A company that moved to a new SEC filer (e.g. a new holding company on top of the old one) starts with an empty history
+# under its new CIK. Its earlier filer's facts fill the periods the new one lacks. new CIK → earlier CIK.
+CIK_BEFORE = {
+    2115436: 34088,   # ExxonMobil Holdings Corporation, holding company formed in 2026 ← Exxon Mobil Corporation
+}
+
+
+def merge_facts(j, old):
+    """Add an earlier filer's company facts to j (in place). trim_facts takes the latest filing per period, so where both
+    filers reported a period the new filer's later filing wins."""
+    for tax, tags in ((old or {}).get("facts") or {}).items():
+        dst = j.setdefault("facts", {}).setdefault(tax, {})
+        for tag, d in tags.items():
+            units = dst.setdefault(tag, {}).setdefault("units", {})
+            for u, fs in ((d or {}).get("units") or {}).items(): units.setdefault(u, []).extend(fs)
+    return j
 
 
 def edgar():
@@ -989,10 +1010,15 @@ def edgar():
         cik, title = ciks.get(t.replace(".", "-")) or ciks.get(t)
         try:
             j = json.loads(sec_get("https://data.sec.gov/api/xbrl/companyfacts/CIK%010d.json" % cik, timeout=90))
+            before = CIK_BEFORE.get(cik)
+            if before: merge_facts(j, json.loads(sec_get("https://data.sec.gov/api/xbrl/companyfacts/CIK%010d.json" % before, timeout=90)))
             f, docs, (tax, cur) = trim_facts(j)
             if not f: raise ValueError("no us-gaap or ifrs-full facts")
             try: er, fl = submissions(cik)
             except Exception as e: er = fl = None; warn("SEC submissions %s failed: %s" % (t, e))
+            if before and er is not None:   # earnings dates filed under the earlier CIK
+                try: er = sorted({d[0]: d for d in submissions(before)[0] + er}.values(), reverse=True)[:12]
+                except Exception as e: warn("SEC submissions %s (earlier filer) failed: %s" % (t, e))
             save("edgar/%s.json" % t, {"t": t, "cik": cik, "name": j.get("entityName") or title, "fetched_at": STAMP,
                                       "source": "SEC EDGAR XBRL company facts (as filed in 10-K and 10-Q)" if tax == "us-gaap" else
                                           "SEC EDGAR XBRL company facts (IFRS, as filed in 20-F / 40-F, in %s)" % cur,
